@@ -8,12 +8,14 @@ venv/
 build/
 dist/
 
-# Du lieu index va model (tao lai khi chay)
+# Du lieu index (tao lai bang cach quet anh) - khop moi thu muc ten "index"
 index/
+
+# Trong so model (ultralytics tu tai yolov8s.pt khi chay lan dau)
 *.pt
 
-# Ban portable cu (chua .venv rieng)
-image_finder_portable_cuda/
+# Config rieng cua may dang chay ban portable (chua duong dan o dia noi bo)
+image_finder_portable_cuda/imagefinder_config.ini
 
 # File tam
 *.bak*
