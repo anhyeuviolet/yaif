@@ -1,0 +1,19 @@
+# Python
+__pycache__/
+*.pyc
+.venv/
+venv/
+
+# Build
+build/
+dist/
+
+# Du lieu index va model (tao lai khi chay)
+index/
+*.pt
+
+# Ban portable cu (chua .venv rieng)
+image_finder_portable_cuda/
+
+# File tam
+*.bak*

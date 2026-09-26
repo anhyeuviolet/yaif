@@ -1,0 +1,75 @@
+============================================================
+  IMAGE FINDER - HUONG DAN SUA LOI TIM KIEM ANH MOI
+============================================================
+
+VAN DE
+------
+Mot so anh moi index gan day khong xuat hien khi tim kiem,
+trong khi cac anh cu van tim duoc binh thuong.
+
+CACH SUA - CHI 2 BUOC
+---------------------
+
+Buoc 1: COPY tat ca noi dung trong thu muc "SendToDesigner"
+        (Fix-ImageFinder.bat, _fix_payload, tools) vao DUNG
+        thu muc cai Image Finder.
+
+        Thu muc cai Image Finder la noi co cac file:
+          - run_portable.bat
+          - launcher_gui.py
+          - indexer.py
+          - .venv\
+          - imagefinder_config.ini
+          - index\
+
+        Cac file moi (Fix-ImageFinder.bat, _fix_payload\,
+        tools\) se nam canh cac file san co. Khong file
+        nao cua ban bi thay doi o buoc nay.
+
+Buoc 2: DOUBLE-CLICK file "Fix-ImageFinder.bat"
+
+        Mot cua so den se hien len, hien tien trinh sua.
+        Khi thay dong "HOAN TAT" thi nhan phim bat ky
+        de dong cua so.
+
+XONG. Mo Image Finder nhu binh thuong, anh moi index tu
+day se tim duoc.
+
+
+CO THE TI MO ROI? CO ROLLBACK KHONG?
+------------------------------------
+Co. Truoc khi sua, script tu dong tao backup:
+  - paths.jsonl.bak.<thoi-gian>
+  - hashes.jsonl.bak.<thoi-gian>
+  - index.faiss.bak.<thoi-gian>
+  - indexer.py.bak.<thoi-gian>
+
+Neu can quay lai phien ban cu:
+  1. Vao thu muc index\global\ (va index\objects\), rename:
+       paths.jsonl.bak.<...>     -> paths.jsonl
+       hashes.jsonl.bak.<...>    -> hashes.jsonl
+       index.faiss.bak.<...>     -> index.faiss
+  2. Trong thu muc cai Image Finder, rename:
+       indexer.py.bak.<...>      -> indexer.py
+
+
+CHAY LAI DUOC KHONG?
+--------------------
+Co. Script idempotent: chay lan 2 se phat hien da sua roi
+va khong lam gi them. An toan double-click bat ky luc nao.
+
+
+SAU KHI SUA, CO BI MAT ANH NAO KHONG?
+--------------------------------------
+Khong mat anh nao tren o cung. Mot so duong dan trong
+paths.jsonl bi cat di vi chung khong co vector tuong ung
+trong index. Lan chay indexer tiep theo, nhung anh do se
+duoc index lai chinh xac va search ra duoc.
+
+
+VAN CON LOI?
+------------
+Gui lai cua so den (chup man hinh) cho dev. Hau het thong
+tin can thiet da hien trong do.
+
+============================================================
