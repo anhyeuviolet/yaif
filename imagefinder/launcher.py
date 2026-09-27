@@ -6,6 +6,9 @@ launcher_debug.py.
   bản cũ gọi messagebox từ thread nền, có thể treo/crash).
 * Tab "Khởi động": bật/tắt chạy cùng Windows (HKCU, không cần Admin), chạy thu nhỏ
   xuống khay, tự bật Web tìm kiếm, tự cập nhật index.
+* Thêm ổ mạng SMB (mật khẩu lưu trong Credential Manager của user, tự kết nối lại
+  khi khởi động), thư mục OneDrive / Google Drive / Dropbox, nhập dữ liệu bản
+  portable cũ.
 """
 
 from __future__ import annotations
@@ -23,7 +26,7 @@ from typing import Callable, List, Optional
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 
-from . import APP_DISPLAY_NAME, __version__, autostart, paths
+from . import APP_DISPLAY_NAME, __version__, autostart, netdrive, paths
 from .config import Config
 from .winutil import SingleInstance, find_free_port, spawn, terminate_tree
 
@@ -139,6 +142,203 @@ class Tray:
                 pass
 
 
+def _index_mentions_drive(index_root: Path, letter: str) -> bool:
+    """Index có bản ghi nào trên ổ letter ('Z:') không — quét nhanh file JSONL."""
+    import re
+
+    pat = re.compile(rb'"(?:drive|path)":\s*"' + re.escape(letter.encode("ascii")), re.IGNORECASE)
+    for sub, name in (("global", "paths.jsonl"), ("objects", "objects.jsonl")):
+        p = index_root / sub / name
+        try:
+            with open(p, "rb") as f:
+                tail = b""
+                while True:
+                    chunk = f.read(1 << 20)
+                    if not chunk:
+                        break
+                    if pat.search(tail + chunk):
+                        return True
+                    tail = chunk[-64:]
+        except OSError:
+            continue
+    return False
+
+
+class NetworkDialog(tk.Toplevel):
+    """Thêm share SMB: \\\\server\\share (hoặc chọn từ ổ đã map), tài khoản tuỳ chọn."""
+
+    def __init__(self, app: "App"):
+        super().__init__(app)
+        self.app = app
+        self.title("Thêm ổ mạng (SMB / NAS)")
+        self.transient(app)
+        self.resizable(False, False)
+        self.var_share = tk.StringVar()
+        self.var_user = tk.StringVar()
+        self.var_pass = tk.StringVar()
+        self.var_save = tk.BooleanVar(value=True)
+        self.var_msg = tk.StringVar()
+
+        f = ttk.Frame(self, padding=14)
+        f.pack(fill="both", expand=True)
+        f.columnconfigure(1, weight=1)
+        ttk.Label(f, text="Đường dẫn share:").grid(row=0, column=0, sticky="w")
+        mapped = [f"{letter}  →  {remote}" for letter, remote in netdrive.mapped_drives()]
+        self.cb = ttk.Combobox(f, textvariable=self.var_share, values=mapped, width=46)
+        self.cb.grid(row=0, column=1, sticky="ew", padx=6)
+        self.cb.bind("<<ComboboxSelected>>", self._on_pick_mapped)
+        ttk.Label(f, text="Ví dụ: \\\\nas\\photos hoặc \\\\192.168.1.10\\Anh"
+                          + ("  (danh sách: ổ đã map)" if mapped else ""),
+                  style="Hint.TLabel").grid(row=1, column=1, sticky="w", padx=6)
+        ttk.Label(f, text="Tên đăng nhập:").grid(row=2, column=0, sticky="w", pady=(10, 0))
+        ttk.Entry(f, textvariable=self.var_user).grid(row=2, column=1, sticky="ew", padx=6, pady=(10, 0))
+        ttk.Label(f, text="Mật khẩu:").grid(row=3, column=0, sticky="w", pady=4)
+        ttk.Entry(f, textvariable=self.var_pass, show="•").grid(row=3, column=1, sticky="ew", padx=6, pady=4)
+        ttk.Label(f, text="Để trống nếu share không cần mật khẩu hoặc Windows đã lưu sẵn.",
+                  style="Hint.TLabel").grid(row=4, column=1, sticky="w", padx=6)
+        ttk.Checkbutton(f, text="Lưu mật khẩu vào Windows Credential Manager (tự kết nối lại khi khởi động)",
+                        variable=self.var_save).grid(row=5, column=0, columnspan=2, sticky="w", pady=(8, 0))
+        ttk.Label(f, textvariable=self.var_msg, foreground="#b00", wraplength=460).grid(
+            row=6, column=0, columnspan=2, sticky="w", pady=(8, 0))
+        bf = ttk.Frame(f)
+        bf.grid(row=7, column=0, columnspan=2, sticky="e", pady=(10, 0))
+        self.btn_ok = ttk.Button(bf, text="Kết nối & thêm", command=self._on_ok)
+        self.btn_ok.pack(side="left", padx=6)
+        ttk.Button(bf, text="Huỷ", command=self.destroy).pack(side="left")
+        self.bind("<Return>", lambda _e: self._on_ok())
+        self.bind("<Escape>", lambda _e: self.destroy())
+        self.grab_set()
+        self.cb.focus_set()
+
+    def _on_pick_mapped(self, _e=None) -> None:
+        v = self.var_share.get()
+        if "→" in v:
+            self.var_share.set(v.split("→", 1)[1].strip())
+
+    def _on_ok(self) -> None:
+        raw = self.var_share.get()
+        if "→" in raw:
+            raw = raw.split("→", 1)[1]
+        folder = netdrive.normalize_share(raw)
+        if not netdrive.valid_share(folder):
+            self.var_msg.set("Nhập đường dẫn dạng \\\\server\\share.")
+            return
+        share = netdrive.share_root(folder) or folder
+        user, pwd, save = self.var_user.get().strip(), self.var_pass.get(), self.var_save.get()
+        self.btn_ok.configure(state="disabled")
+        self.var_msg.set("Đang kết nối…")
+
+        def work():
+            try:
+                netdrive.connect(share, user or None, pwd or None)
+                if save and user:
+                    netdrive.save_credential(netdrive.server_of(share), user, pwd)
+                if not os.path.isdir(folder + "\\"):
+                    raise OSError(f"Đã kết nối nhưng không mở được thư mục {folder}")
+            except OSError as e:
+                msg = str(e)
+                self.app.post(lambda: self._failed(msg))
+                return
+            self.app.post(lambda: self._done(share, folder))
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def _failed(self, msg: str) -> None:
+        if self.winfo_exists():
+            self.var_msg.set(msg)
+            self.btn_ok.configure(state="normal")
+
+    def _done(self, share: str, folder: str) -> None:
+        if self.winfo_exists():
+            self.destroy()
+        self.app._network_connected(share, folder)
+
+
+class ImportDialog(tk.Toplevel):
+    """Xem trước bản portable cũ, chọn dùng tại chỗ hay sao chép."""
+
+    def __init__(self, app: "App", info):
+        from .legacy import fmt_size, free_space, model_warnings
+
+        super().__init__(app)
+        self.app = app
+        self.info = info
+        self.cancelled = threading.Event()
+        self.title("Nhập dữ liệu từ bản portable cũ")
+        self.transient(app)
+        self.minsize(560, 380)
+
+        f = ttk.Frame(self, padding=14)
+        f.pack(fill="both", expand=True)
+        f.columnconfigure(0, weight=1)
+        f.rowconfigure(0, weight=1)
+        txt = tk.Text(f, height=14, wrap="word", font=("Consolas", 9))
+        txt.insert("1.0", info.summary())
+        warns = model_warnings(info, app.cfg.clip_model, app.cfg.clip_pretrained)
+        if warns:
+            txt.insert("end", "\n\n⚠ " + "\n⚠ ".join(warns))
+        txt.configure(state="disabled")
+        txt.grid(row=0, column=0, sticky="nsew")
+
+        self.var_mode = tk.StringVar(value="inplace")
+        self.var_settings = tk.BooleanVar(value=True)
+        opt = ttk.LabelFrame(f, text="Cách dùng index cũ", padding=8)
+        opt.grid(row=1, column=0, sticky="ew", pady=8)
+        dst = paths.default_index_dir()
+        free = free_space(dst)
+        ttk.Radiobutton(opt, text=f"Dùng tại chỗ — trỏ tới {info.index_dir}", value="inplace",
+                        variable=self.var_mode).grid(row=0, column=0, sticky="w")
+        ttk.Radiobutton(opt, text=f"Sao chép sang {dst}  (cần {fmt_size(info.size_bytes)}"
+                                  + (f", còn trống {fmt_size(free)})" if free is not None else ")"),
+                        value="copy", variable=self.var_mode).grid(row=1, column=0, sticky="w")
+        ttk.Checkbutton(opt, text="Nhập cả danh sách thư mục ảnh và cài đặt (YOLO, thiết bị, batch…)",
+                        variable=self.var_settings).grid(row=2, column=0, sticky="w", pady=(6, 0))
+        if not info.has_index:
+            self.var_mode.set("inplace")
+            for w in opt.winfo_children()[:2]:
+                w.configure(state="disabled")
+
+        self.progress = ttk.Progressbar(f, mode="determinate", maximum=100)
+        self.progress.grid(row=2, column=0, sticky="ew")
+        self.var_msg = tk.StringVar()
+        ttk.Label(f, textvariable=self.var_msg, wraplength=540).grid(row=3, column=0, sticky="w", pady=4)
+        bf = ttk.Frame(f)
+        bf.grid(row=4, column=0, sticky="e")
+        self.btn_ok = ttk.Button(bf, text="Nhập", command=self._on_ok)
+        self.btn_ok.pack(side="left", padx=6)
+        ttk.Button(bf, text="Huỷ", command=self._on_cancel).pack(side="left")
+        self.protocol("WM_DELETE_WINDOW", self._on_cancel)
+        self.grab_set()
+
+    def _on_ok(self) -> None:
+        self.btn_ok.configure(state="disabled")
+        self.var_msg.set("Đang nhập…")
+        self.app._run_import(self.info, self.var_mode.get() == "copy", self.var_settings.get(), self)
+
+    def _on_cancel(self) -> None:
+        if str(self.btn_ok["state"]) == "disabled" and not self.cancelled.is_set():
+            self.cancelled.set()  # đang chép -> dừng, dọn thư mục tạm
+            self.var_msg.set("Đang huỷ…")
+            return
+        self.destroy()
+
+    def set_progress(self, done: int, total: int) -> None:
+        from .legacy import fmt_size
+
+        if self.winfo_exists():
+            self.progress.configure(maximum=max(total, 1), value=done)
+            self.var_msg.set(f"Đang sao chép {fmt_size(done)} / {fmt_size(total)}")
+
+    def failed(self, msg: str) -> None:
+        if not self.winfo_exists():
+            return
+        if self.cancelled.is_set():
+            self.destroy()
+            return
+        self.var_msg.set("✖ " + msg)
+        self.btn_ok.configure(state="normal")
+
+
 class App(tk.Tk):
     def __init__(self, autostarted: bool = False):
         super().__init__()
@@ -167,9 +367,15 @@ class App(tk.Tk):
         self.log(f"Dữ liệu & cấu hình: {paths.data_dir()}"
                  + (" (portable)" if paths.is_portable() else ""))
 
+        self._net_ready = threading.Event()
+        self._reconnect_shares()
+        from .legacy import take_pending_marker
+        pending = take_pending_marker()
+        if pending:
+            self.after(600, lambda: self._pending_legacy_import(pending))
         if autostarted:
             self._on_autostart()
-        elif not self.cfg.image_roots:
+        elif not self.cfg.image_roots and not pending:
             self.after(400, self._first_run_hint)
 
     # ------------------------------------------------------------------ utils
@@ -234,6 +440,7 @@ class App(tk.Tk):
         self.var_start_index = tk.BooleanVar(value=c.get_startup("auto_index_on_start"))
         self.var_tray = tk.BooleanVar(value=c.get_startup("minimize_to_tray"))
         self.var_prune_repair = tk.BooleanVar(value=False)
+        self.var_cloud = tk.BooleanVar(value=c.download_cloud_files)
         self.var_status = tk.StringVar(value="Sẵn sàng")
         self.var_web = tk.StringVar(value="Web tìm kiếm: đang tắt")
         self.var_progress_text = tk.StringVar(value="")
@@ -255,6 +462,7 @@ class App(tk.Tk):
             except (tk.TclError, ValueError):
                 pass
         c.open_browser_on_start = self.var_open_browser.get()
+        c.download_cloud_files = self.var_cloud.get()
         c.set_startup("start_minimized", self.var_start_min.get())
         c.set_startup("start_search_server", self.var_start_web.get())
         c.set_startup("auto_index_on_start", self.var_start_index.get())
@@ -317,17 +525,25 @@ class App(tk.Tk):
         box.columnconfigure(0, weight=1)
         f.rowconfigure(0, weight=1)
         self.roots = tk.Listbox(box, height=6, selectmode="extended", activestyle="none")
-        self.roots.grid(row=0, column=0, rowspan=4, sticky="nsew")
-        box.rowconfigure(3, weight=1)
+        self.roots.grid(row=0, column=0, rowspan=7, sticky="nsew")
+        box.rowconfigure(6, weight=1)
         for r in self.cfg.image_roots:
             self.roots.insert("end", r)
-        ttk.Button(box, text="➕ Thêm thư mục…", command=self.on_add_root).grid(row=0, column=1, sticky="ew", padx=(8, 0))
-        ttk.Button(box, text="Gỡ mục đã chọn", command=self.on_remove_root).grid(row=1, column=1, sticky="ew", padx=(8, 0), pady=4)
+        pad = {"sticky": "ew", "padx": (8, 0), "pady": (0, 4)}
+        ttk.Button(box, text="➕ Thêm thư mục…", command=self.on_add_root).grid(row=0, column=1, **pad)
+        ttk.Button(box, text="🌐 Thêm ổ mạng…", command=self.on_add_network).grid(row=1, column=1, **pad)
+        self.cloud_btn = ttk.Menubutton(box, text="☁ OneDrive / Google Drive ▾")
+        self.cloud_btn.grid(row=2, column=1, **pad)
+        self.cloud_btn.bind("<Button-1>", lambda _e: self._refresh_cloud_menu(), add="+")
+        self._refresh_cloud_menu()
+        ttk.Button(box, text="Gỡ mục đã chọn", command=self.on_remove_root).grid(row=3, column=1, **pad)
         self.recent_btn = ttk.Menubutton(box, text="Gần đây ▾")
-        self.recent_btn.grid(row=2, column=1, sticky="ew", padx=(8, 0))
+        self.recent_btn.grid(row=4, column=1, **pad)
         self._refresh_recent_menu()
-        ttk.Label(box, text="Có thể chọn ổ mạng (\\\\server\\share). Thư mục con được quét tự động.",
-                  style="Hint.TLabel").grid(row=4, column=0, columnspan=2, sticky="w", pady=(4, 0))
+        ttk.Button(box, text="📦 Nhập từ bản cũ…", command=self.on_import_legacy).grid(row=5, column=1, **pad)
+        ttk.Label(box, text="Có thể chọn ổ mạng (\\\\server\\share) và thư mục OneDrive / Google Drive. "
+                            "Thư mục con được quét tự động.",
+                  style="Hint.TLabel").grid(row=7, column=0, columnspan=2, sticky="w", pady=(4, 0))
 
         opt = ttk.LabelFrame(f, text="2. Tuỳ chọn index", padding=8)
         opt.grid(row=1, column=0, sticky="ew", pady=8)
@@ -446,8 +662,15 @@ class App(tk.Tk):
                 ttk.Label(frame, text=label).grid(row=i, column=0, sticky="w", pady=3)
                 widget.grid(row=i, column=1, sticky="w", padx=6)
                 ttk.Label(frame, text=hint, style="Hint.TLabel").grid(row=i, column=2, sticky="w")
+        cloud = ttk.LabelFrame(f, text="Thư mục đám mây (OneDrive / Google Drive / Dropbox)", padding=10)
+        cloud.grid(row=2, column=0, sticky="ew", pady=(0, 10))
+        ttk.Checkbutton(cloud, text="Cho phép tải về các file chỉ có trên mây khi index",
+                        variable=self.var_cloud, command=self._on_toggle_cloud).grid(row=0, column=0, sticky="w")
+        ttk.Label(cloud, text="Mặc định: bỏ qua file chưa tải về máy (không tốn dung lượng/băng thông, "
+                              "không bị coi là đã xoá). Bật lên: client đồng bộ sẽ tải từng file về khi index.",
+                  style="Hint.TLabel", wraplength=720).grid(row=1, column=0, sticky="w")
         bf = ttk.Frame(f)
-        bf.grid(row=2, column=0, sticky="w")
+        bf.grid(row=3, column=0, sticky="w")
         ttk.Button(bf, text="Lưu cài đặt", command=lambda: (self._save_settings(), self.log("Đã lưu cài đặt."))
                    ).pack(side="left")
         ttk.Button(bf, text="Mở thư mục dữ liệu", command=lambda: self._open_path(paths.data_dir())
@@ -474,6 +697,10 @@ class App(tk.Tk):
                         variable=self.var_prune_repair).grid(row=4, column=0, columnspan=2, sticky="w", pady=6)
         ttk.Button(f, text="Mở thư mục index", command=lambda: self._open_path(Path(self.var_index.get()))
                    ).grid(row=5, column=0, sticky="w", pady=6)
+        ttk.Button(f, text="Nhập từ bản cũ…", command=self.on_import_legacy, width=22).grid(
+            row=6, column=0, sticky="w", pady=4)
+        ttk.Label(f, text="Dùng tiếp index + cài đặt của bản portable cũ (không phải index lại).",
+                  style="Hint.TLabel").grid(row=6, column=1, sticky="w", padx=8)
         return f
 
     # ------------------------------------------------------------------ roots
@@ -488,6 +715,12 @@ class App(tk.Tk):
 
     def _add_root(self, d: str) -> None:
         d = os.path.normpath(d)
+        unc = netdrive.to_unc(d)
+        if unc:
+            # Ổ map (Z:) -> lưu UNC gốc: index không phụ thuộc ký tự ổ.
+            self.log(f"{d} là ổ mạng đã map → dùng đường dẫn gốc {unc}")
+            self._offer_remap(d, unc)
+            d = unc
         if d not in self.roots.get(0, "end"):
             self.roots.insert("end", d)
         self.cfg.add_recent_scan_path(d)
@@ -526,6 +759,194 @@ class App(tk.Tk):
             return True
         except OSError:
             return False
+
+    # ------------------------------------------------------------------ network
+    def _reconnect_shares(self) -> None:
+        """Kết nối lại các share đã lưu (nền) — mật khẩu lấy từ Credential Manager."""
+        shares = self.cfg.network_shares
+        if not shares or not self.cfg.reconnect_on_start or not netdrive.IS_WINDOWS:
+            self._net_ready.set()
+            return
+
+        def work():
+            try:
+                results = netdrive.reconnect(shares)
+            finally:
+                self._net_ready.set()
+            failed = [(s, e) for s, e in results if e]
+            for s, e in results:
+                self.log(f"✔ Đã kết nối {s}" if not e else f"⚠ Không kết nối được {s}: {e}")
+            if failed:
+                self.post(lambda: self.tray.notify(
+                    "Không kết nối được ổ mạng: " + ", ".join(s for s, _ in failed)))
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def _after_network(self, fn: Callable[[], None], timeout: float = 90.0) -> None:
+        """Gọi fn (trên luồng giao diện) khi đã thử kết nối lại ổ mạng xong."""
+        def wait():
+            self._net_ready.wait(timeout)
+            self.post(fn)
+        threading.Thread(target=wait, daemon=True).start()
+
+    def on_add_network(self) -> None:
+        if not netdrive.IS_WINDOWS:
+            messagebox.showinfo("Ổ mạng", "Kết nối ổ mạng chỉ hỗ trợ trên Windows. "
+                                "Hãy mount share rồi dùng “Thêm thư mục…”.")
+            return
+        NetworkDialog(self)
+
+    def _network_connected(self, share: str, folder: str) -> None:
+        self.cfg.add_network_share(share)
+        self._add_root(folder)
+        self.log(f"✔ Đã thêm ổ mạng {folder}")
+
+    def _offer_remap(self, old_prefix: str, unc: str) -> None:
+        """Index cũ có đường dẫn theo ổ map -> đề nghị đổi sang UNC để khỏi index lại."""
+        idx = Path(self.var_index.get().strip() or paths.default_index_dir())
+        letter = old_prefix[:2].upper()
+        new_prefix = (netdrive.to_unc(letter + "\\") or "").rstrip("\\")
+        if not new_prefix or not _index_mentions_drive(idx, letter):
+            return
+        if not messagebox.askyesno(
+                "Đổi đường dẫn trong index",
+                f"Index hiện có ảnh trên ổ {letter} (ổ mạng đã map tới {new_prefix}).\n\n"
+                f"Đổi các đường dẫn {letter}\\… trong index thành {new_prefix}\\… để không phải index "
+                "lại? (Index được sao lưu trước khi đổi.)"):
+            return
+        if self.index_job and self.index_job.running:
+            messagebox.showwarning("Đang index", "Hãy dừng việc cập nhật index rồi thêm lại thư mục.")
+            return
+        self.run_doctor("remap", ["--from", letter + "\\", "--to", new_prefix])
+
+    # ------------------------------------------------------------------ cloud
+    def _refresh_cloud_menu(self) -> None:
+        from .clouddrives import detect_cloud_folders
+
+        menu = tk.Menu(self.cloud_btn, tearoff=False)
+        try:
+            found = detect_cloud_folders()
+        except Exception as e:  # registry/ổ lạ không được làm hỏng giao diện
+            found = []
+            self.log(f"Không dò được thư mục đám mây: {e}")
+        for label, p in found:
+            menu.add_command(label=f"{label}: {p}", command=lambda p=p: self._pick_cloud_folder(p))
+        if not found:
+            menu.add_command(label="(không tìm thấy OneDrive / Google Drive / Dropbox)", state="disabled")
+        self.cloud_btn["menu"] = menu
+
+    def _pick_cloud_folder(self, base: str) -> None:
+        d = filedialog.askdirectory(title="Chọn thư mục ảnh trong thư mục đồng bộ", initialdir=base,
+                                    mustexist=True)
+        if not d:
+            return
+        self._add_root(d)
+        if not self.cfg.download_cloud_files:
+            self.log("☁ File chỉ có trên mây (chưa tải về máy) sẽ được bỏ qua khi index. "
+                     "Đổi trong Cài đặt nâng cao nếu muốn index cả chúng.")
+
+    def _on_toggle_cloud(self) -> None:
+        if self.var_cloud.get() and not messagebox.askyesno(
+                "Tải file từ đám mây",
+                "Khi index, client đồng bộ (OneDrive / Google Drive…) sẽ tải về máy từng file chỉ có "
+                "trên mây — có thể tốn nhiều dung lượng ổ đĩa và băng thông.\n\nVẫn bật?"):
+            self.var_cloud.set(False)
+        self._save_settings()
+
+    # ------------------------------------------------------------------ legacy import
+    def on_import_legacy(self) -> None:
+        if (self.index_job and self.index_job.running) or (self.doctor_job and self.doctor_job.running):
+            messagebox.showwarning("Đang bận", "Hãy đợi cập nhật index / bảo trì xong.")
+            return
+        d = filedialog.askdirectory(title="Chọn thư mục bản portable cũ (có run_portable.bat)", mustexist=True)
+        if d:
+            self._show_import_dialog(d)
+
+    def _show_import_dialog(self, folder: str, silent: bool = False) -> None:
+        from .legacy import LegacyError, detect
+
+        try:
+            info = detect(folder)
+        except (LegacyError, OSError) as e:
+            if silent:
+                self.log(f"⚠ Không nhập được bản cũ: {e}")
+            else:
+                messagebox.showerror("Không nhận ra bản cũ", str(e))
+            return
+        ImportDialog(self, info)
+
+    def _pending_legacy_import(self, folder: str) -> None:
+        """Installer đã ghi thư mục bản cũ -> nhập cài đặt, dùng index tại chỗ."""
+        from .legacy import LegacyError, import_legacy
+
+        self.log(f"Nhập dữ liệu bản portable cũ đã chọn khi cài đặt: {folder}")
+        try:
+            info, target = import_legacy(folder, self.cfg, copy=False, log=self.log)
+        except (LegacyError, OSError) as e:
+            self.log(f"⚠ Không dùng tại chỗ được: {e}")
+            self._show_import_dialog(folder, silent=True)
+            return
+        self._reload_from_cfg()
+        if info.has_index:
+            self._post_import_check()
+
+    def _run_import(self, info, copy: bool, settings: bool, dlg: "ImportDialog") -> None:
+        from .legacy import LegacyError, import_legacy
+
+        self.var_status.set("Đang nhập dữ liệu bản cũ…")
+
+        def progress(done: int, total: int) -> None:
+            self.post(lambda: dlg.set_progress(done, total))
+
+        def work():
+            try:
+                _, target = import_legacy(info.folder, self.cfg, copy, settings=settings, progress=progress,
+                                          cancelled=dlg.cancelled.is_set, log=self.log)
+            except (LegacyError, OSError) as e:
+                err = str(e)
+                self.post(lambda: (dlg.failed(err), self.var_status.set("Sẵn sàng")))
+                return
+
+            def done():
+                dlg.destroy()
+                self.var_status.set("Sẵn sàng")
+                self._reload_from_cfg()
+                self.log(f"✔ Đã nhập bản cũ. Index: {target}")
+                if info.has_index:
+                    self._post_import_check()
+
+            self.post(done)
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def _reload_from_cfg(self) -> None:
+        self.roots.delete(0, "end")
+        for r in self.cfg.image_roots:
+            self.roots.insert("end", r)
+        self.var_index.set(self.cfg.index_directory)
+        self.var_mode.set(self.cfg.scan_mode)
+        self._init_vars_from_cfg()
+        self._refresh_recent_menu()
+
+    def _post_import_check(self) -> None:
+        def after_check(rc: int) -> None:
+            if rc == 0:
+                messagebox.showinfo("Nhập xong", "Index cũ nhất quán — có thể tìm kiếm ngay.\n\n"
+                                    "“Cập nhật index” sẽ chỉ xử lý ảnh mới.")
+                return
+            if messagebox.askyesno("Index cũ có lỗi",
+                                   "Index cũ bị lệch (thường do bản cũ ghi đè chunk).\n\n"
+                                   "Chạy “Sửa index” ngay? (Có sao lưu trước khi sửa.)"):
+                self.run_doctor("repair", on_done=after_repair)
+
+        def after_repair(rc: int) -> None:
+            if rc == 0 and messagebox.askyesno(
+                    "Kiểm tra sâu",
+                    "Đã sửa lệch số lượng. Index cũ còn có thể bị lệch nội dung (ảnh mới tìm không ra).\n\n"
+                    "Chạy “Kiểm tra sâu & sửa” ngay? (Nạp model, mất vài phút.)"):
+                self.run_doctor("verify", confirm=False)
+
+        self.run_doctor("check", on_done=after_check)
 
     def on_reset(self) -> None:
         if messagebox.askyesno("Khôi phục mặc định", "Đưa các cài đặt về mặc định? "
@@ -573,6 +994,9 @@ class App(tk.Tk):
                  "--clip-model", c.clip_model, "--clip-pretrained", c.clip_pretrained]
         if not self.var_prune.get():
             args.append("--no-prune")
+        if c.download_cloud_files:
+            args.append("--download-cloud")
+        args += ["--net-workers", str(c.network_workers)]
         try:
             proc = spawn("index", args, stdin=True)
         except OSError as e:
@@ -723,8 +1147,10 @@ class App(tk.Tk):
             self.start_web(open_browser=True)
 
     # ------------------------------------------------------------------ doctor
-    def run_doctor(self, action: str) -> None:
+    def run_doctor(self, action: str, extra: Optional[List[str]] = None,
+                   on_done: Optional[Callable[[int], None]] = None, confirm: bool = True) -> None:
         if self.doctor_job and self.doctor_job.running:
+            messagebox.showinfo("Đang bảo trì", "Đang có tác vụ bảo trì chạy, hãy đợi xong.")
             return
         if self.index_job and self.index_job.running and action != "check":
             messagebox.showwarning("Đang index", "Hãy dừng việc cập nhật index trước.")
@@ -733,11 +1159,11 @@ class App(tk.Tk):
         if not idx or not Path(idx).exists():
             messagebox.showwarning("Chưa có index", "Thư mục index chưa tồn tại.")
             return
-        args = [action, "--index", idx]
+        args = [action, "--index", idx] + list(extra or [])
         if action == "repair" and self.var_prune_repair.get():
             args.append("--prune-missing")
         if action == "verify":
-            if not messagebox.askyesno("Kiểm tra sâu", "Kiểm tra sâu sẽ nạp model và tính lại vài chục ảnh.\n"
+            if confirm and not messagebox.askyesno("Kiểm tra sâu", "Kiểm tra sâu sẽ nạp model và tính lại vài chục ảnh.\n"
                                        "Nếu phát hiện lệch sẽ sao lưu rồi cắt phần lệch (ảnh đó được index "
                                        "lại ở lần cập nhật sau).\n\nTiếp tục?"):
                 return
@@ -751,15 +1177,17 @@ class App(tk.Tk):
         self.var_status.set("Đang bảo trì index…")
         self.doctor_job = Job("doctor", proc,
                               lambda l: self.post(lambda: None if l.startswith("@@") else self._append_log(l)),
-                              lambda rc: self.post(lambda: self._on_doctor_exit(action, rc)))
+                              lambda rc: self.post(lambda: self._on_doctor_exit(action, rc, on_done)))
 
-    def _on_doctor_exit(self, action: str, rc: int) -> None:
+    def _on_doctor_exit(self, action: str, rc: int, on_done: Optional[Callable[[int], None]] = None) -> None:
         self.doctor_job = None
         self.var_status.set("Sẵn sàng")
         if action == "check":
             self.log("✔ Index nhất quán." if rc == 0 else "⚠ Index có vấn đề — dùng “Sửa index”.")
         else:
             self.log("✔ Bảo trì xong." if rc == 0 else f"✖ Bảo trì lỗi (mã {rc}).")
+        if on_done:
+            on_done(rc)
 
     # ------------------------------------------------------------------ autostart
     def _refresh_autostart_ui(self) -> None:
@@ -807,10 +1235,15 @@ class App(tk.Tk):
         c = self.cfg
         if c.get_startup("start_minimized") and self.tray.available:
             self.withdraw()
-        if c.get_startup("start_search_server"):
-            self.after(4000, lambda: self.start_web(open_browser=False))
-        if c.get_startup("auto_index_on_start") and c.image_roots:
-            self.after(60000, self.start_index)
+
+        def go() -> None:
+            # Chỉ bật web / index sau khi đã thử kết nối lại các ổ mạng.
+            if c.get_startup("start_search_server"):
+                self.after(4000, lambda: self.start_web(open_browser=False))
+            if c.get_startup("auto_index_on_start") and c.image_roots:
+                self.after(60000, self.start_index)
+
+        self._after_network(go)
 
     def _first_run_hint(self) -> None:
         self.log("Chào bạn! Bước 1: “Thêm thư mục…” chứa ảnh. Bước 2: “Cập nhật index”. "

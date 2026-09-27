@@ -20,8 +20,8 @@ jobs:
   tests:
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
         with:
           python-version: "3.11"
       - name: Unit tests (không cần torch)
@@ -37,8 +37,8 @@ jobs:
     env:
       BUNDLE_MODELS: ${{ github.event_name != 'workflow_dispatch' || inputs.bundle_models }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
         with:
           python-version: "3.11"
           cache: pip
@@ -62,7 +62,7 @@ jobs:
 
       - name: Cache models
         if: env.BUNDLE_MODELS == 'true'
-        uses: actions/cache@v4
+        uses: actions/cache@v5
         with:
           path: build-models
           key: models-vitb32-laion2b-yolov8s-v1
@@ -103,6 +103,16 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "index failed: $LASTEXITCODE" }
           & $w doctor check --index "$env:RUNNER_TEMP\idx"
           if ($LASTEXITCODE -ne 0) { throw "doctor check failed" }
+          # Kế thừa bản portable cũ: config cũ + index -> sao chép sang thư mục mới
+          $old = "$env:RUNNER_TEMP\oldportable"
+          New-Item -ItemType Directory -Force $old | Out-Null
+          Copy-Item "$env:RUNNER_TEMP\idx" "$old\index" -Recurse
+          Set-Content "$old\imagefinder_config.ini" "[SCAN]`r`nimage_roots = $env:RUNNER_TEMP\pics`r`nbatch_size = 16`r`n[UI]`r`nport_range_start = 7999`r`n" -Encoding utf8
+          & $w doctor import --from $old --copy --index "$env:RUNNER_TEMP\idx2"
+          if ($LASTEXITCODE -ne 0) { throw "doctor import failed: $LASTEXITCODE" }
+          $reindex = & $w index --root "$env:RUNNER_TEMP\pics" --out "$env:RUNNER_TEMP\idx2" --mode both --device cpu
+          if ($LASTEXITCODE -ne 0) { throw "index on imported copy failed" }
+          if (-not ($reindex -match "^@@TOTAL 0$")) { $reindex; throw "imported index was re-indexed" }
           $p = Start-Process -FilePath $w -ArgumentList @("search","--index","$env:RUNNER_TEMP\idx","--port","7861") -PassThru -NoNewWindow -RedirectStandardOutput "$env:RUNNER_TEMP\web.log"
           $ok = $false
           for ($i = 0; $i -lt 90; $i++) {
@@ -131,8 +141,16 @@ jobs:
         run: |
           $ErrorActionPreference = "Stop"
           $setup = Get-ChildItem dist\ImageFinder-Setup-*.exe | Select-Object -First 1
-          $p = Start-Process $setup.FullName -ArgumentList "/VERYSILENT","/SUPPRESSMSGBOXES","/NORESTART","/TASKS=autostart,autostart\web" -Wait -PassThru
-          if ($p.ExitCode -ne 0) { throw "setup exit $($p.ExitCode)" }
+          $old = "$env:RUNNER_TEMP\oldportable_setup"
+          New-Item -ItemType Directory -Force "$old\index\global" | Out-Null
+          Set-Content "$old\imagefinder_config.ini" "[SCAN]`r`nbatch_size = 16`r`n" -Encoding utf8
+          $p = Start-Process $setup.FullName -ArgumentList "/VERYSILENT","/SUPPRESSMSGBOXES","/NORESTART","/TASKS=autostart,autostart\web","/LEGACYDIR=`"$old`"","/LOG=`"$env:RUNNER_TEMP\setup.log`"" -Wait -PassThru
+          if ($p.ExitCode -ne 0) { Get-Content "$env:RUNNER_TEMP\setup.log" -Tail 40; throw "setup exit $($p.ExitCode)" }
+          $marker = "$env:LOCALAPPDATA\ImageFinder\legacy_import.txt"
+          if (-not (Test-Path $marker)) { Get-Content "$env:RUNNER_TEMP\setup.log" -Tail 40; throw "legacy marker not written" }
+          $m = (Get-Content $marker -Encoding utf8 | Select-Object -First 1).Trim()
+          Write-Host "Legacy marker: $m"
+          if ($m -ne $old) { throw "legacy marker mismatch: $m" }
           $app = "$env:LOCALAPPDATA\Programs\ImageFinder\ImageFinder.exe"
           if (-not (Test-Path $app)) { throw "not installed per-user at $app" }
           $run = (Get-ItemProperty "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run").ImageFinder
@@ -144,7 +162,7 @@ jobs:
           Start-Sleep -Seconds 3
           if ((Get-ItemProperty "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run").ImageFinder) { throw "autostart not removed on uninstall" }
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v6
         with:
           name: ImageFinder-Setup-${{ steps.ver.outputs.version }}
           path: dist/ImageFinder-Setup-*.exe
@@ -153,6 +171,6 @@ jobs:
 
       - name: Release (tag)
         if: startsWith(github.ref, 'refs/tags/v')
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3
         with:
           files: dist/ImageFinder-Setup-*.exe

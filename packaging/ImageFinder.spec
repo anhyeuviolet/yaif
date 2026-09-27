@@ -12,7 +12,8 @@ ROOT = os.path.abspath(os.path.join(SPECPATH, ".."))
 datas = [(os.path.join(ROOT, "assets"), "assets")]
 binaries = []
 hiddenimports = ["imagefinder.indexer", "imagefinder.search_app", "imagefinder.doctor",
-                 "imagefinder.launcher", "pystray._win32"]
+                 "imagefinder.launcher", "imagefinder.legacy", "imagefinder.netdrive",
+                 "imagefinder.clouddrives", "pystray._win32"]
 
 for pkg in ("faiss", "torchvision", "gradio", "gradio_client", "safehttpx", "groovy", "open_clip", "ultralytics"):
     try:

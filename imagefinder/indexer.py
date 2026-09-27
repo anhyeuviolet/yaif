@@ -10,6 +10,10 @@ Cải tiến so với bản cũ:
   * Ảnh đã bị xoá / sửa được gỡ khỏi index; ảnh không có vật thể không bị chạy
     YOLO lại mỗi lần; đường dẫn trùng (khác kiểu '/' '\\') bị loại.
   * Không lỗi khi chọn thiết bị 'auto' (bản cũ truyền 'auto' vào torch).
+  * Thư mục đồng bộ đám mây: file "chỉ có trên mây" được bỏ qua (không bị tải về,
+    không bị coi là đã xoá) trừ khi bật ``--download-cloud``.
+  * Ổ mạng: giới hạn số luồng đọc riêng, thử lại khi mạng chập chờn; share mất
+    kết nối giữa chừng -> lưu phần đã làm, phần còn lại để lần sau.
 
 Giao tiếp với launcher qua stdout: các dòng bắt đầu bằng ``@@`` là sự kiện máy
 đọc (``@@PROGRESS done total``...). Dừng êm bằng cách gửi dòng ``STOP`` vào stdin.
@@ -29,6 +33,7 @@ from pathlib import Path
 from typing import Callable, Dict, Iterable, List, Optional, Sequence, Set, Tuple
 
 from . import paths
+from .clouddrives import is_placeholder
 from .drives import canonical_drive
 from .index_store import _fsync_file
 from .imaging import (ALLOWED_EXTS, MAX_SIDE_FOR_EMB, load_image, long_path, norm_path, path_key,
@@ -53,11 +58,14 @@ class ScanResult:
     files: Dict[str, Tuple[str, int, int]] = field(default_factory=dict)  # key -> (path, mtime, size)
     ok_roots: List[str] = field(default_factory=list)
     failed_dirs: List[str] = field(default_factory=list)
+    cloud_only: Set[str] = field(default_factory=set)  # key file "chỉ có trên mây" bị bỏ qua
 
     def prunable(self, path: str) -> bool:
         """Có chắc chắn file này đã bị xoá không (nằm trong root quét được và
         không thuộc thư mục bị lỗi truy cập)?"""
         k = path_key(path)
+        if k in self.cloud_only:
+            return False
         if not any(_under(k, r) for r in self.ok_roots):
             return False
         return not any(_under(k, d) for d in self.failed_dirs)
@@ -68,7 +76,8 @@ def _under(key: str, root_key: str) -> bool:
     return key == root_key or key.startswith(root_key + os.sep)
 
 
-def scan_images(roots: Iterable[str], stop: threading.Event, log: Log = log) -> ScanResult:
+def scan_images(roots: Iterable[str], stop: threading.Event, log: Log = log,
+                download_cloud: bool = False) -> ScanResult:
     res = ScanResult()
     for root in roots:
         root = norm_path(root)
@@ -97,10 +106,16 @@ def scan_images(roots: Iterable[str], stop: threading.Event, log: Log = log) -> 
                         continue
                     st = e.stat()  # Windows: lấy từ kết quả liệt kê, không tốn I/O
                     p = norm_path(short_path(e.path))
+                    if not download_cloud and is_placeholder(st):
+                        res.cloud_only.add(path_key(p))
+                        continue
                     res.files.setdefault(path_key(p), (p, int(st.st_mtime), int(st.st_size)))
                 except OSError:
                     continue
             stack.extend(sorted(subdirs, reverse=True))
+    if res.cloud_only:
+        log(f"Bỏ qua {len(res.cloud_only)} file chỉ có trên mây (chưa tải về máy). "
+            "Bật “Cho phép tải file chỉ-trên-mây” nếu muốn index cả các file này.")
     return res
 
 
@@ -219,6 +234,10 @@ class Options:
     commit_seconds: float = 90.0
     model: str = "ViT-B-32"
     pretrained: str = "laion2b_s34b_b79k"
+    download_cloud: bool = False
+    net_workers: int = 4       # số ảnh đọc đồng thời trên mỗi share mạng
+    net_retries: int = 3
+    net_retry_delay: float = 2.0
 
 
 @dataclass
@@ -231,6 +250,7 @@ class _Loaded:
     tensor: object = None
     phash: str = ""
     error: str = ""
+    offline: bool = False  # share mạng mất kết nối -> không tính là lỗi, index lần sau
 
 
 def run_indexing(roots: Sequence[str], out: Path, opts: Options, embedder,
@@ -247,11 +267,11 @@ def run_indexing(roots: Sequence[str], out: Path, opts: Options, embedder,
     do_obj = opts.mode in ("object", "both")
     out = Path(out)
     stats = {"scanned": 0, "global_added": 0, "objects_added": 0, "images_done": 0,
-             "errors": 0, "stopped": False}
+             "errors": 0, "offline": 0, "stopped": False}
 
     emit("PHASE", "scan")
     t0 = time.time()
-    scan = scan_images(roots, stop, log)
+    scan = scan_images(roots, stop, log, opts.download_cloud)
     stats["scanned"] = len(scan.files)
     log(f"Tìm thấy {len(scan.files)} ảnh trong {time.time() - t0:.1f}s")
     if stop.is_set():
@@ -299,16 +319,23 @@ def run_indexing(roots: Sequence[str], out: Path, opts: Options, embedder,
 
     max_side = MAX_SIDE_FOR_EMB if todo_o else 448
     prep = embedder.preprocess
+    net = _NetGuard(opts, log)
 
     def load(key: str) -> _Loaded:
         p, mt, sz = scan.files[key]
         item = _Loaded(p, mt, sz)
+        share = net.share_of(p)
+        if share and net.is_offline(share):
+            item.offline = True
+            return item
         try:
-            img, orig = load_image(p, max_side)
+            img, orig = net.read(p, share, lambda: load_image(p, max_side))
             item.img, item.orig = img, orig
             if key in todo_g:
                 item.tensor = prep(img)
                 item.phash = str(imagehash.phash(img))
+        except _ShareOffline:
+            item.offline = True
         except Exception as e:  # ảnh hỏng, không có quyền đọc...
             item.error = f"{type(e).__name__}: {e}"
         return item
@@ -355,11 +382,13 @@ def run_indexing(roots: Sequence[str], out: Path, opts: Options, embedder,
             items = [f.result() for f in nxt]
             nxt = [pool.submit(load, k) for k in batches[bi + 1]] if bi + 1 < len(batches) else []
 
-            ok = [it for it in items if not it.error]
+            ok = [it for it in items if not it.error and not it.offline]
             for it in items:
                 if it.error:
                     stats["errors"] += 1
                     log(f"Bỏ qua {it.path}: {it.error}")
+            n_offline = sum(1 for it in items if it.offline)
+            stats["offline"] += n_offline
 
             # ---- global ----
             g_items = [it for it in ok if it.tensor is not None]
@@ -397,8 +426,9 @@ def run_indexing(roots: Sequence[str], out: Path, opts: Options, embedder,
             emit("PROGRESS", done, total, f"{rate:.1f}", eta)
 
             pend = (gstore.pending if gstore else 0) + (ostore.pending if ostore else 0)
-            if pend >= opts.commit_every or time.time() - last_commit >= opts.commit_seconds:
-                commit()
+            if (pend >= opts.commit_every or time.time() - last_commit >= opts.commit_seconds
+                    or (n_offline and pend)):
+                commit()  # share vừa mất kết nối -> lưu ngay phần đã làm
             embedder_cache = getattr(embedder, "empty_cache", None)
             if embedder_cache and bi % 20 == 19:
                 embedder_cache()
@@ -409,7 +439,82 @@ def run_indexing(roots: Sequence[str], out: Path, opts: Options, embedder,
     stats["stopped"] = stop.is_set()
     log(f"Xong: +{stats['global_added']} ảnh (global), +{stats['objects_added']} vật thể, "
         f"{stats['errors']} lỗi, {time.time() - t_start:.0f}s")
+    if stats["offline"]:
+        log(f"{stats['offline']} ảnh trên ổ mạng mất kết nối ({', '.join(sorted(net.offline))}) "
+            "chưa được index — sẽ được xử lý ở lần cập nhật sau.")
     return stats
+
+
+class _ShareOffline(Exception):
+    pass
+
+
+class _NetGuard:
+    """Đọc ảnh trên share mạng: giới hạn số luồng / share, thử lại khi mạng chập
+    chờn, đánh dấu share mất kết nối để bỏ qua nhanh phần còn lại."""
+
+    def __init__(self, opts: Options, log: Log):
+        self.opts = opts
+        self.log = log
+        self.offline: Set[str] = set()
+        self._sems: Dict[str, threading.Semaphore] = {}
+        self._lock = threading.Lock()
+        self._remote_letters: Dict[str, bool] = {}
+
+    def share_of(self, path: str) -> Optional[str]:
+        d = canonical_drive(path)
+        if d.startswith("\\"):
+            return d
+        if len(d) == 2 and d[1] == ":":
+            with self._lock:
+                if d not in self._remote_letters:
+                    from .netdrive import is_remote_letter
+                    self._remote_letters[d] = is_remote_letter(d)
+            return d if self._remote_letters[d] else None
+        return None
+
+    def is_offline(self, share: str) -> bool:
+        return share in self.offline
+
+    def _sem(self, share: str) -> threading.Semaphore:
+        with self._lock:
+            s = self._sems.get(share)
+            if s is None:
+                s = self._sems[share] = threading.Semaphore(max(1, self.opts.net_workers))
+            return s
+
+    @staticmethod
+    def reachable(share: str) -> bool:
+        return os.path.isdir(share + os.sep)
+
+    def read(self, path: str, share: Optional[str], fn):
+        if not share:
+            return fn()
+        from .netdrive import is_network_error
+
+        attempts = max(1, self.opts.net_retries)
+        for i in range(attempts):
+            if share in self.offline:
+                raise _ShareOffline(share)
+            try:
+                with self._sem(share):
+                    return fn()
+            except OSError as e:
+                # File hỏng / không đọc được trên share vẫn online -> lỗi thường, không thử lại.
+                if not is_network_error(e) and self.reachable(share):
+                    raise
+                if i + 1 < attempts:
+                    time.sleep(self.opts.net_retry_delay * (i + 1))
+                    continue
+                if self.reachable(share):
+                    raise
+                with self._lock:
+                    if share not in self.offline:
+                        self.offline.add(share)
+                        self.log(f"⚠ Mất kết nối tới {share} — lưu phần đã làm, bỏ qua ảnh còn lại "
+                                 "trên ổ này (sẽ index ở lần sau).")
+                raise _ShareOffline(share) from e
+        raise AssertionError("unreachable")
 
 
 def _add_crops(it: _Loaded, boxes, min_ratio: float, prep, out_t: list, out_r: list) -> int:
@@ -480,6 +585,9 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--det-imgsz", type=int, default=640)
     ap.add_argument("--min-box-ratio", type=float, default=0.02)
     ap.add_argument("--no-prune", action="store_true", help="Không gỡ ảnh đã bị xoá khỏi index")
+    ap.add_argument("--download-cloud", action="store_true",
+                    help="Index cả file chỉ có trên mây (OneDrive...) — client sẽ tải chúng về máy")
+    ap.add_argument("--net-workers", type=int, default=4, help="Số ảnh đọc đồng thời trên mỗi ổ mạng")
     ap.add_argument("--clip-model", default="ViT-B-32")
     ap.add_argument("--clip-pretrained", default="laion2b_s34b_b79k")
     return ap
@@ -497,7 +605,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     configure_threads(a.workers)
     opts = Options(mode=a.mode, batch_size=a.batch_size, workers=a.workers, prune=not a.no_prune,
                    det_conf=a.det_conf, det_iou=a.det_iou, det_imgsz=a.det_imgsz,
-                   min_box_ratio=a.min_box_ratio, model=a.clip_model, pretrained=a.clip_pretrained)
+                   min_box_ratio=a.min_box_ratio, model=a.clip_model, pretrained=a.clip_pretrained,
+                   download_cloud=a.download_cloud, net_workers=max(1, a.net_workers))
     try:
         def make_embedder():
             emit("PHASE", "load_model")

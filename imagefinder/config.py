@@ -21,6 +21,10 @@ DEFAULTS: Dict[str, Dict[str, str]] = {
         "workers": "0",  # 0 = tự chọn theo số nhân CPU
         "clip_model": DEFAULT_CLIP_MODEL,
         "clip_pretrained": DEFAULT_CLIP_PRETRAINED,
+        # File "chỉ có trên mây" (OneDrive Files On-Demand...): mặc định bỏ qua để
+        # không kéo cả thư viện về máy.
+        "download_cloud_files": "false",
+        "network_workers": "4",  # số luồng đọc ảnh đồng thời trên mỗi lần quét ổ mạng
     },
     "DETECTION": {
         "confidence": "0.25",
@@ -45,6 +49,12 @@ DEFAULTS: Dict[str, Dict[str, str]] = {
     "RECENT": {
         "recent_scan_paths": "",
         "recent_index_dirs": "",
+    },
+    "NETWORK": {
+        # Share SMB đã thêm (\\server\share|...). Mật khẩu nằm trong Windows
+        # Credential Manager của user, không bao giờ nằm trong INI.
+        "shares": "",
+        "reconnect_on_start": "true",
     },
 }
 
@@ -195,6 +205,18 @@ class Config:
     def clip_pretrained(self) -> str:
         return self._get("SCAN", "clip_pretrained").strip() or DEFAULT_CLIP_PRETRAINED
 
+    @property
+    def download_cloud_files(self) -> bool:
+        return self._bool("SCAN", "download_cloud_files")
+
+    @download_cloud_files.setter
+    def download_cloud_files(self, v: bool) -> None:
+        self._set("SCAN", "download_cloud_files", bool(v))
+
+    @property
+    def network_workers(self) -> int:
+        return self._int("SCAN", "network_workers", 1, 32)
+
     # ---------------- DETECTION ----------------
     @property
     def det_conf(self) -> float:
@@ -265,6 +287,23 @@ class Config:
         if key not in DEFAULTS["STARTUP"]:
             raise KeyError(key)
         self._set("STARTUP", key, bool(v))
+
+    # ---------------- NETWORK ----------------
+    @property
+    def network_shares(self) -> List[str]:
+        return self._split(self._get("NETWORK", "shares"))
+
+    def add_network_share(self, share: str) -> None:
+        items = [x for x in self.network_shares if x.lower() != share.lower()]
+        self._set("NETWORK", "shares", "|".join(items + [share]))
+
+    def remove_network_share(self, share: str) -> None:
+        items = [x for x in self.network_shares if x.lower() != share.lower()]
+        self._set("NETWORK", "shares", "|".join(items))
+
+    @property
+    def reconnect_on_start(self) -> bool:
+        return self._bool("NETWORK", "reconnect_on_start")
 
     # ---------------- RECENT ----------------
     @property

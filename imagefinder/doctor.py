@@ -5,10 +5,16 @@ Fix-ImageFinder.bat.
     imagefinder doctor check   --index <dir>
     imagefinder doctor repair  --index <dir> [--prune-missing]
     imagefinder doctor verify  --index <dir> [--fix] [--device cpu]
+    imagefinder doctor import  --from <thư mục bản portable cũ> [--copy] [--index <đích>]
+    imagefinder doctor remap   --index <dir> --from Z:\\Anh --to \\\\nas\\photos\\Anh
 
 * ``repair`` sao lưu vào ``<index>/backups/<thời-gian>/`` rồi: gộp chunk cũ, cắt
   phần lệch giữa vector và metadata, gỡ dòng hỏng / trùng, chuẩn hoá lại trường
   ``drive``, (tuỳ chọn) gỡ ảnh không còn tồn tại.
+* ``import`` nhập cài đặt + index từ bản portable cũ (dùng tại chỗ hoặc ``--copy``
+  sang thư mục index của user), rồi chạy ``check``.
+* ``remap`` đổi tiền tố đường dẫn trong index (ví dụ ổ map ``Z:`` -> UNC gốc) để
+  không phải index lại; bản ghi trùng sau khi đổi bị gỡ.
 * ``verify`` tính lại embedding cho một số ảnh mẫu để phát hiện index bị lệch
   nội dung (lỗi của bản cũ: chunk bị ghi đè). ``--fix`` cắt index tại vị trí lệch
   đầu tiên; lần index sau các ảnh đó sẽ được index lại đúng.
@@ -137,6 +143,103 @@ def repair(index_root: Path, prune_missing: bool = False) -> None:
     _log("@@DONE")
 
 
+def _prefix_key(p: str) -> str:
+    return path_key(p).rstrip("\\/")
+
+
+def remap(index_root: Path, old_prefix: str, new_prefix: str) -> int:
+    """Đổi tiền tố đường dẫn (không phân biệt hoa thường / kiểu dấu gạch)."""
+    from .index_store import VectorStore, read_jsonl, valid
+
+    old_k = _prefix_key(old_prefix)
+    new_root = os.path.normpath(new_prefix).rstrip("\\/")
+    if not old_k or not new_root:
+        raise ValueError("Tiền tố rỗng")
+
+    def mapped(p: str) -> Optional[str]:
+        k = path_key(p)
+        if k == old_k or k.startswith(old_k + os.sep):
+            rest = os.path.normpath(p)[len(old_k):].lstrip("\\/")
+            return os.path.join(new_root, rest) if rest else new_root
+        return None
+
+    backup(index_root)  # trước khi mở ghi (mở ghi có thể gộp chunk cũ...)
+    total = 0
+    for sub, meta_name, mode in SUBDIRS:
+        folder = index_root / sub
+        if not folder.exists():
+            continue
+        store = VectorStore(folder, meta_name, mode, _log).open(writable=True)
+        changed = 0
+        for r in store.records:
+            if valid(r):
+                np_ = mapped(r["path"])
+                if np_ is not None:
+                    r["path"], r["drive"] = np_, canonical_drive(np_)
+                    changed += 1
+        extra = None
+        proc_path = folder / "processed.jsonl"
+        if mode == "objects" and proc_path.exists():
+            processed = [r for r in read_jsonl(proc_path, keep_invalid=False) if r and r.get("path")]
+            for r in processed:
+                np_ = mapped(r["path"])
+                if np_ is not None:
+                    r["path"] = np_
+                    changed += 1
+            extra = {"processed.jsonl": list({path_key(r["path"]): r for r in processed}.values())}
+        if not changed:
+            _log(f"[{sub}] không có đường dẫn nào bắt đầu bằng {old_prefix}")
+            continue
+        # Cả đường dẫn cũ và mới cùng có trong index -> giữ bản ghi đầu tiên.
+        seen, drop = set(), []
+        for i, r in enumerate(store.records):
+            if not valid(r):
+                continue
+            key = (path_key(r["path"]), tuple(r.get("box") or ()))
+            if key in seen:
+                drop.append(i)
+            seen.add(key)
+        if drop:
+            store.remove_ids(drop, extra)
+        else:
+            store._rewrite_all(extra)
+        total += changed
+        _log(f"[{sub}] đã đổi {changed} đường dẫn {old_prefix} -> {new_root}"
+             + (f", gỡ {len(drop)} bản ghi trùng" if drop else ""))
+    _log("@@DONE")
+    return total
+
+
+def import_cmd(src: Path, copy: bool, dest: Optional[Path]) -> int:
+    from .config import Config
+    from .legacy import LegacyError, fmt_size, import_legacy
+
+    cfg = Config()
+    last = [-1]
+
+    def progress(done: int, total: int) -> None:
+        pct = int(done * 100 / max(total, 1))
+        if pct != last[0]:
+            last[0] = pct
+            print(f"@@PROGRESS {done} {total}", flush=True)
+
+    try:
+        info, target = import_legacy(src, cfg, copy, dest, progress=progress, log=_log)
+    except LegacyError as e:
+        _log(f"LỖI: {e}")
+        return 2
+    _log(info.summary())
+    _log(f"Cấu hình đã lưu: {cfg.path}")
+    if not info.has_index:
+        _log("Không có index cũ — chỉ nhập cài đặt.")
+        return 0
+    _log(f"Index dùng từ giờ: {target} ({fmt_size(info.size_bytes)})")
+    if check(target):
+        return 0
+    _log("Gợi ý: chạy 'doctor repair' rồi 'doctor verify --fix' (index cũ từng bị lỗi chunk ghi đè).")
+    return 1
+
+
 def verify(index_root: Path, device: str = "cpu", samples: int = 24, fix: bool = False,
            threshold: float = 0.85) -> None:
     """Phát hiện index lệch nội dung bằng cách embed lại một số ảnh."""
@@ -233,13 +336,24 @@ def main(argv: Optional[List[str]] = None) -> int:
     paths.fix_console_encoding()
     paths.setup_runtime_env()
     ap = argparse.ArgumentParser(prog="imagefinder doctor", description="Kiểm tra / sửa index")
-    ap.add_argument("action", choices=["check", "repair", "verify"])
-    ap.add_argument("--index", required=True)
+    ap.add_argument("action", choices=["check", "repair", "verify", "import", "remap"])
+    ap.add_argument("--index", help="Thư mục index (với import: đích khi --copy)")
     ap.add_argument("--prune-missing", action="store_true")
     ap.add_argument("--fix", action="store_true")
     ap.add_argument("--device", default="cpu")
     ap.add_argument("--samples", type=int, default=24)
+    ap.add_argument("--from", dest="src", help="import: thư mục bản cũ; remap: tiền tố cũ")
+    ap.add_argument("--to", help="remap: tiền tố mới")
+    ap.add_argument("--copy", action="store_true", help="import: sao chép index sang thư mục của user")
     a = ap.parse_args(argv)
+    if a.action == "import":
+        if not a.src:
+            ap.error("import cần --from <thư mục bản cũ>")
+        return import_cmd(Path(a.src).expanduser(), a.copy, Path(a.index).expanduser() if a.index else None)
+    if not a.index:
+        ap.error("cần --index")
+    if a.action == "remap" and not (a.src and a.to):
+        ap.error("remap cần --from và --to")
     root = Path(a.index).expanduser()
     if not root.exists():
         _log(f"Không tồn tại: {root}")
@@ -249,6 +363,8 @@ def main(argv: Optional[List[str]] = None) -> int:
             return 0 if check(root) else 1
         if a.action == "repair":
             repair(root, a.prune_missing)
+        elif a.action == "remap":
+            remap(root, a.src, a.to)
         else:
             verify(root, a.device, a.samples, a.fix)
     except Exception as e:

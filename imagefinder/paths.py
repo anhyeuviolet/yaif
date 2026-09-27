@@ -98,6 +98,11 @@ def config_path() -> Path:
     return data_dir() / CONFIG_FILENAME
 
 
+def legacy_marker_path() -> Path:
+    """Installer ghi thư mục bản portable cũ (UTF-8) vào đây; launcher nhập rồi xoá."""
+    return data_dir() / "legacy_import.txt"
+
+
 def default_index_dir() -> Path:
     return data_dir() / "index"
 

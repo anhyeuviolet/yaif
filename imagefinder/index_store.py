@@ -37,6 +37,7 @@ try:
 except ImportError as e:  # pragma: no cover
     raise SystemExit(f"Thiếu thư viện FAISS (pip install faiss-cpu): {e}") from e
 
+from .config import DEFAULT_CLIP_MODEL, DEFAULT_CLIP_PRETRAINED
 from .drives import canonical_drive
 from .imaging import path_key
 
@@ -320,14 +321,7 @@ class VectorStore:
         """Trả về thông báo lỗi nếu index được tạo bằng model khác."""
         if not self.count:
             return None
-        m = self.meta.get("model")
-        p = self.meta.get("pretrained")
-        if m is None:  # index cũ: luôn là ViT-B-32/laion2b
-            m, p = "ViT-B-32", "laion2b_s34b_b79k"
-        if (m, p) != (model, pretrained):
-            return (f"Index {self.dir} được tạo bằng model {m}/{p}, khác model hiện tại "
-                    f"{model}/{pretrained}. Hãy chọn thư mục index khác hoặc tạo lại index.")
-        return None
+        return model_mismatch(self.meta, self.dir, model, pretrained)
 
     def set_model(self, model: str, pretrained: str) -> None:
         self.meta["model"] = model
@@ -410,6 +404,23 @@ class VectorStore:
         if self.legacy_hashes_path.exists() or self.meta.get("version") != FORMAT_VERSION:
             if self.records or self.index is not None:
                 self._rewrite_all()
+
+
+def index_model(meta: dict) -> tuple:
+    """(model, pretrained) ghi trong meta.json; index cũ không ghi -> ViT-B-32/laion2b."""
+    m = meta.get("model")
+    if m is None:
+        return DEFAULT_CLIP_MODEL, DEFAULT_CLIP_PRETRAINED
+    return m, meta.get("pretrained")
+
+
+def model_mismatch(meta: dict, folder, model: str, pretrained: str) -> Optional[str]:
+    """Thông báo lỗi nếu index (theo meta.json) được tạo bằng model khác."""
+    m, p = index_model(meta)
+    if (m, p) != (model, pretrained):
+        return (f"Index {folder} được tạo bằng model {m}/{p}, khác model hiện tại "
+                f"{model}/{pretrained}. Hãy chọn thư mục index khác hoặc tạo lại index.")
+    return None
 
 
 def valid(rec: Optional[dict]) -> bool:
