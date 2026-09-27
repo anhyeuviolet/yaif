@@ -2,7 +2,7 @@ name: Build Windows installer
 
 on:
   push:
-    branches: [main, master, "claude/**"]
+    branches: [main, master]
     tags: ["v*"]
   pull_request:
   workflow_dispatch:
@@ -95,6 +95,8 @@ jobs:
         run: |
           $ErrorActionPreference = "Stop"
           $w = "dist\ImageFinder\ImageFinderWorker.exe"
+          # Ảnh chụp thư mục chương trình trước khi chạy -> phát hiện app ghi vào đó
+          $before = @{}; Get-ChildItem dist\ImageFinder -Recurse -File | ForEach-Object { $before[$_.FullName] = $_.LastWriteTimeUtc.Ticks }
           $env:IMAGEFINDER_DATA_DIR = "$env:RUNNER_TEMP\ifdata"
           python -c "from PIL import Image; import os; os.makedirs(r'$env:RUNNER_TEMP\pics\sub', exist_ok=True); [Image.new('RGB',(320,240),c).save(rf'$env:RUNNER_TEMP\pics\sub\{i}.jpg') for i,c in enumerate([(255,0,0),(0,255,0),(0,0,255),(250,250,250)])]"
           & $w index --root "$env:RUNNER_TEMP\pics" --out "$env:RUNNER_TEMP\idx" --mode both --device cpu --batch-size 4
@@ -112,7 +114,7 @@ jobs:
           Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue
           if (-not $ok) { throw "search web UI did not start" }
           # Không được ghi gì vào thư mục chương trình
-          $written = Get-ChildItem dist\ImageFinder -Recurse -File | Where-Object { $_.LastWriteTime -gt (Get-Date).AddMinutes(-10) -and $_.Name -notlike "*.pyc" }
+          $written = Get-ChildItem dist\ImageFinder -Recurse -File | Where-Object { $_.Name -notlike "*.pyc" -and ((-not $before.ContainsKey($_.FullName)) -or $before[$_.FullName] -ne $_.LastWriteTimeUtc.Ticks) }
           if ($written) { $written | Format-Table FullName; throw "App wrote into its install directory" }
 
       - name: Install Inno Setup
