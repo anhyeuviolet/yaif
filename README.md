@@ -1,61 +1,114 @@
 # Image Finder
 
-Tìm ảnh theo nội dung (CLIP + FAISS) và theo vật thể (YOLOv8), giao diện launcher Tkinter + web Gradio.
+Tìm ảnh theo nội dung (CLIP + FAISS), theo vật thể (YOLOv8) và theo mô tả chữ. Giao diện
+launcher (Tkinter) + trang tìm kiếm trên trình duyệt (Gradio, chỉ chạy trong máy).
 
-## Yêu cầu
+**Chạy được với tài khoản Windows thường (không có quyền Administrator)** trên Windows 10/11.
 
-- Windows, Python 3.11 trở lên (có lệnh `py` hoặc `python` trong PATH).
-- Kết nối mạng ở lần chạy đầu để tải thư viện và model.
+## Cài đặt cho người dùng (khuyên dùng)
 
-## Cài đặt và chạy
+1. Tải `ImageFinder-Setup-x.y.z.exe` (từ GitHub Actions → artifact, hoặc Releases).
+2. Chạy file cài đặt — **không hỏi quyền Admin**, cài vào `%LOCALAPPDATA%\Programs\ImageFinder`.
+3. Ở bước *Chọn tác vụ bổ sung* có thể chọn:
+   - **Tự chạy Image Finder khi đăng nhập Windows** (ẩn dưới khay hệ thống),
+   - **Tự bật Web tìm kiếm** để mở trang tìm ảnh tức thì,
+   - **Tự cập nhật index cho ảnh mới** (chạy nền sau khi khởi động 1 phút).
+4. Mở app → *Thêm thư mục…* → *Cập nhật index* → *Mở trang tìm kiếm*.
 
-Sau khi clone, chạy một trong hai:
+Bản cài đã đóng gói sẵn Python, thư viện, model CLIP và YOLO (máy đích không cần Internet,
+không cần cài Python hay VC++ Redistributable).
 
-- `0.launcher.vbs` — chạy ẩn cửa sổ console.
-- `run_portable.bat` — chạy có console, dễ xem lỗi.
+Có thể bật/tắt khởi động cùng Windows bất cứ lúc nào trong tab **Khởi động cùng Windows**
+của app. Nếu từng tắt trong *Task Manager › Startup apps*, app sẽ báo và bật lại được.
 
-Script sẽ tự:
+Gỡ cài đặt: *Settings › Apps* (không cần Admin). Trình gỡ hỏi có xoá luôn dữ liệu index không.
 
-1. Tạo `.venv` nếu chưa có.
-2. Cài `torch`, `torchvision` bản CPU.
-3. Cài `requirements.txt`.
-4. Mở `launcher_gui.py`.
+### Vì sao chạy được không cần Admin
 
-## Dữ liệu không nằm trong repo
+| Thành phần | Vị trí / cơ chế | Cần Admin? |
+|---|---|---|
+| Chương trình | `%LOCALAPPDATA%\Programs\ImageFinder` (Inno Setup `PrivilegesRequired=lowest`) | Không |
+| Cấu hình, index, model tải thêm, log, file tạm | `%LOCALAPPDATA%\ImageFinder` | Không |
+| Khởi động cùng Windows | `HKCU\...\CurrentVersion\Run` (dự phòng: shortcut trong thư mục Startup của user) | Không |
+| Web tìm kiếm | chỉ lắng nghe `127.0.0.1` → không bật hộp thoại Firewall | Không |
+| VC++ runtime | DLL đặt cạnh exe (app-local) | Không |
+| Chỉ 1 phiên chạy | mutex `Local\` + socket 127.0.0.1 | Không |
+| Dừng tiến trình | chỉ tiến trình con của chính app (`taskkill /PID`) | Không |
 
-Các thứ sau được tạo lại khi chạy, nên không đưa lên git:
+App không bao giờ ghi vào thư mục cài đặt, không `pip install` lúc chạy, không tạo venv,
+và đặt `YOLO_CONFIG_DIR`, `GRADIO_TEMP_DIR`, `HF_HOME`, `TORCH_HOME` về thư mục dữ liệu của user.
 
-| Thứ | Tạo lại thế nào |
-|---|---|
-| `.venv/` | `run_portable.bat` tự tạo và cài thư viện. |
-| Model CLIP `ViT-B-32 / laion2b_s34b_b79k` | `open_clip` tự tải lần đầu (lưu trong cache Hugging Face của user). |
-| `yolov8s.pt` | Code tìm `models/yolov8s.pt` hoặc `yolov8s.pt` cạnh app; không có thì `ultralytics` tự tải. |
-| `index/` | Mở launcher, chọn thư mục ảnh, bấm quét. Thư mục index mặc định là `./index`. |
-| `imagefinder_config.ini` | `config_manager.py` tự tạo với giá trị mặc định nếu thiếu. |
+Lưu ý: nếu công ty dùng AppLocker/SRP chặn chạy exe trong `%LOCALAPPDATA%`, hãy nhờ IT cho phép
+thư mục cài đặt hoặc dùng bản portable đặt ở thư mục được phép.
 
-Muốn dùng lại index cũ: chép thư mục `index/` từ máy cũ sang, rồi trỏ launcher tới đó.
+## Chạy từ source (portable / dev)
 
-## Dùng GPU (CUDA)
+Cần Python 3.11+ (cài bản *Install for me only* là đủ, không cần Admin).
 
-Script mặc định cài torch bản CPU. Để dùng GPU, sau khi chạy lần đầu:
+- `0.launcher.vbs` — chạy không hiện console (lần đầu sẽ hiện console để cài thư viện).
+- `run_portable.bat` — tạo `.venv`, cài torch CPU + `requirements.txt` (chỉ khi thay đổi), mở app.
+
+Ở chế độ này cấu hình và index nằm ngay trong thư mục repo (giữ tương thích bản portable cũ:
+`imagefinder_config.ini`, `index/`, `yolov8s.pt` cạnh app vẫn được dùng).
+
+Dòng lệnh (chạy từ thư mục repo):
 
 ```bat
-.venv\Scripts\activate
-pip install --force-reinstall --index-url https://download.pytorch.org/whl/cu121 torch torchvision
+.venv\Scripts\python -m imagefinder index  --root D:\Anh --out index --mode both
+.venv\Scripts\python -m imagefinder search --index index --port 7860
+.venv\Scripts\python -m imagefinder doctor check  --index index
+.venv\Scripts\python -m imagefinder doctor repair --index index [--prune-missing]
+.venv\Scripts\python -m imagefinder doctor verify --index index --fix
 ```
 
-Rồi chọn `cuda` trong ô thiết bị của launcher. Đổi `cu121` theo bản CUDA của máy.
+### GPU (CUDA)
 
-## Build file exe
+```bat
+.venv\Scripts\python -m pip install --force-reinstall --index-url https://download.pytorch.org/whl/cu121 torch torchvision
+```
 
-`build_exe.bat` — tạo venv, cài thư viện và PyInstaller, build theo `ImageFinderYOLO.spec`.
+rồi chọn `auto`/`cuda` trong *Cài đặt nâng cao*. Nếu không có GPU, app tự quay về CPU.
+
+## Build bản cài
+
+- Tự động: GitHub Actions `.github/workflows/build-windows.yml` (build PyInstaller, đóng gói
+  model, chạy thử exe đã đóng gói, build Inno Setup, cài/gỡ thử ở chế độ per-user).
+- Thủ công trên Windows: `build_installer.bat` (cần Python 3.11 và Inno Setup 6.5+, đều cài
+  được không cần Admin).
 
 ## Cấu trúc
 
-- `launcher_gui.py` — giao diện chính: quét, di chuyển index, mở app tìm kiếm.
-- `indexer.py` — quét ảnh, tạo index CLIP (`index/global`) và vật thể (`index/objects`).
-- `app.py` — web Gradio để tìm ảnh.
-- `config_manager.py`, `path_utils.py` — cấu hình và xử lý đường dẫn.
-- `tools/` — script kiểm tra và sửa index.
-- `SendToDesigner/` — gói sửa lỗi gửi cho người dùng.
-- `image_finder_portable_cuda/` — bản portable cũ, giữ lại để đối chiếu, sẽ refactor sau. Không có `index/` và config của máy cũ.
+```
+ImageFinder.pyw            điểm vào (GUI) — cũng là entry của PyInstaller
+imagefinder/
+  launcher.py              giao diện launcher (tab Thư viện / Tìm kiếm / Khởi động / Cài đặt / Bảo trì)
+  indexer.py               quét ảnh & tạo index (global + vật thể trong 1 lượt)
+  search_app.py            web tìm kiếm (Gradio)
+  index_store.py           lưu FAISS + JSONL an toàn khi crash, tự sửa lệch
+  doctor.py                kiểm tra / sửa / kiểm tra sâu index
+  models.py                nạp CLIP / YOLO, chọn thiết bị, tìm trọng số
+  imaging.py               đọc ảnh (xoay EXIF, giải mã JPEG nhanh)
+  drives.py                chuẩn hoá ổ đĩa / share mạng
+  config.py                cấu hình INI
+  paths.py                 thư mục chương trình / dữ liệu (per-user hoặc portable)
+  autostart.py             khởi động cùng Windows (HKCU)
+  winutil.py               tiến trình ẩn, 1 phiên chạy, cổng trống
+packaging/                 PyInstaller spec, script build, tải model
+installer/                 Inno Setup script + tiếng Việt
+tests/                     pytest (không cần torch)
+```
+
+## Định dạng index
+
+```
+index/global/index.faiss     IndexFlatIP (vector CLIP đã chuẩn hoá)
+index/global/paths.jsonl     {"path","drive","phash","mtime","size"} — dòng i ↔ vector i
+index/objects/index.faiss
+index/objects/objects.jsonl  {"path","box","label","conf","drive","mtime","size"}
+index/objects/processed.jsonl  ảnh đã chạy YOLO (kể cả ảnh không có vật thể)
+index/*/meta.json            phiên bản, model, số lượng
+```
+
+Index của bản cũ được đọc trực tiếp và tự chuyển đổi (gộp `index_chunk_*.faiss` còn sót,
+gộp `hashes.jsonl` vào `paths.jsonl`, cắt phần lệch) ở lần cập nhật đầu tiên. Nếu index cũ
+từng bị lệch nội dung (ảnh mới tìm không ra), dùng *Bảo trì index › Kiểm tra sâu & sửa*.
