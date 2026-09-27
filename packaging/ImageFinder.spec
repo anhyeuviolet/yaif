@@ -33,6 +33,17 @@ for pkg in ("gradio", "gradio_client", "open_clip_torch", "ultralytics", "torch"
 
 datas += collect_data_files("timm")
 
+# gradio ghi gradio/hash_seed.txt vào chính thư mục cài đặt ở lần chạy đầu nếu file
+# chưa có -> đóng gói sẵn để app không bao giờ ghi vào thư mục chương trình.
+import tempfile
+import uuid
+_seed_dir = tempfile.mkdtemp(prefix="if_gradio_seed_")
+_seed = os.path.join(_seed_dir, "hash_seed.txt")
+with open(_seed, "w") as _f:
+    _f.write(uuid.uuid4().hex)
+datas = [d for d in datas if os.path.basename(d[0]) != "hash_seed.txt"]
+datas.append((_seed, "gradio"))
+
 # faiss-cpu (delvewheel) để DLL phụ thuộc (openblas, libomp...) trong site-packages/faiss_cpu.libs
 import glob
 import site
