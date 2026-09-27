@@ -18,6 +18,8 @@ COMMANDS = ("launcher", "index", "search", "doctor")
 
 def main(argv: Optional[List[str]] = None) -> int:
     multiprocessing.freeze_support()
+    from .paths import fix_console_encoding
+    fix_console_encoding()
     argv = list(sys.argv[1:] if argv is None else argv)
     cmd = argv[0] if argv and argv[0] in COMMANDS else "launcher"
     rest = argv[1:] if argv and argv[0] in COMMANDS else argv

@@ -35,7 +35,7 @@ import numpy as np
 try:
     import faiss
 except ImportError as e:  # pragma: no cover
-    raise SystemExit("Thiếu thư viện FAISS (pip install faiss-cpu)") from e
+    raise SystemExit(f"Thiếu thư viện FAISS (pip install faiss-cpu): {e}") from e
 
 from .drives import canonical_drive
 from .imaging import path_key

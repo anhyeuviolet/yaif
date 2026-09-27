@@ -14,7 +14,7 @@ binaries = []
 hiddenimports = ["imagefinder.indexer", "imagefinder.search_app", "imagefinder.doctor",
                  "imagefinder.launcher", "pystray._win32"]
 
-for pkg in ("gradio", "gradio_client", "safehttpx", "groovy", "open_clip", "ultralytics"):
+for pkg in ("faiss", "gradio", "gradio_client", "safehttpx", "groovy", "open_clip", "ultralytics"):
     try:
         d, b, h = collect_all(pkg)
         datas += d
@@ -32,6 +32,15 @@ for pkg in ("gradio", "gradio_client", "open_clip_torch", "ultralytics", "torch"
         pass
 
 datas += collect_data_files("timm")
+
+# faiss-cpu (delvewheel) để DLL phụ thuộc (openblas, libomp...) trong site-packages/faiss_cpu.libs
+import glob
+import site
+for sp in site.getsitepackages():
+    for libdir in glob.glob(os.path.join(sp, "faiss_cpu*.libs")):
+        for dll in glob.glob(os.path.join(libdir, "*.dll")):
+            binaries.append((dll, os.path.basename(libdir)))
+            binaries.append((dll, "."))
 
 excludes = ["matplotlib.tests", "numpy.tests", "PyQt5", "PyQt6", "PySide2", "PySide6",
             "IPython", "jupyter", "notebook", "tensorflow", "tensorboard", "pytest"]
