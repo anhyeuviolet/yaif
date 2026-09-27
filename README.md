@@ -112,3 +112,8 @@ index/*/meta.json            phiên bản, model, số lượng
 Index của bản cũ được đọc trực tiếp và tự chuyển đổi (gộp `index_chunk_*.faiss` còn sót,
 gộp `hashes.jsonl` vào `paths.jsonl`, cắt phần lệch) ở lần cập nhật đầu tiên. Nếu index cũ
 từng bị lệch nội dung (ảnh mới tìm không ra), dùng *Bảo trì index › Kiểm tra sâu & sửa*.
+
+## Việc tiếp theo
+
+Xem [TODO.md](TODO.md): kế thừa dữ liệu bản portable cũ, kết nối ổ mạng SMB / thư mục
+OneDrive – Google Drive, và các việc kiểm thử còn treo.
