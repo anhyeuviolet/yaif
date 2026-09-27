@@ -14,7 +14,7 @@ binaries = []
 hiddenimports = ["imagefinder.indexer", "imagefinder.search_app", "imagefinder.doctor",
                  "imagefinder.launcher", "pystray._win32"]
 
-for pkg in ("faiss", "gradio", "gradio_client", "safehttpx", "groovy", "open_clip", "ultralytics"):
+for pkg in ("faiss", "torchvision", "gradio", "gradio_client", "safehttpx", "groovy", "open_clip", "ultralytics"):
     try:
         d, b, h = collect_all(pkg)
         datas += d
