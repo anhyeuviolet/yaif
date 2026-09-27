@@ -1,0 +1,176 @@
+name: Build Windows installer
+
+on:
+  push:
+    branches: [main, master]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      bundle_models:
+        description: "Đóng gói sẵn model CLIP + YOLO vào bản cài (không cần Internet trên máy đích)"
+        type: boolean
+        default: true
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  tests:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.11"
+      - name: Unit tests (không cần torch)
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install faiss-cpu==1.12.0 numpy==2.1.2 Pillow==11.0.0 ImageHash==4.3.2 pytest
+          python -m pytest -q tests
+
+  build:
+    needs: tests
+    runs-on: windows-latest
+    timeout-minutes: 90
+    env:
+      BUNDLE_MODELS: ${{ github.event_name != 'workflow_dispatch' || inputs.bundle_models }}
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.11"
+          cache: pip
+          cache-dependency-path: |
+            requirements.txt
+            requirements-dev.txt
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip wheel setuptools
+          # Một lần resolve duy nhất -> torch và torchvision luôn cùng phiên bản (bản CPU)
+          python -m pip install --extra-index-url https://download.pytorch.org/whl/cpu torch torchvision -r requirements.txt -r requirements-dev.txt
+          python -c "import torch, torchvision, torchvision.ops as o; print(torch.__version__, torchvision.__version__); b = torch.tensor([[0, 0, 1, 1], [0, 0, 1, 1], [2, 2, 3, 3.]]); print('nms', o.nms(b, torch.tensor([0.9, 0.8, 0.7]), 0.5))"
+
+      - name: Version
+        id: ver
+        shell: pwsh
+        run: |
+          $v = (Select-String -Path imagefinder\__init__.py -Pattern '__version__ = "(.+)"').Matches[0].Groups[1].Value
+          "version=$v" >> $env:GITHUB_OUTPUT
+
+      - name: Cache models
+        if: env.BUNDLE_MODELS == 'true'
+        uses: actions/cache@v5
+        with:
+          path: build-models
+          key: models-vitb32-laion2b-yolov8s-v1
+
+      - name: Fetch models
+        if: env.BUNDLE_MODELS == 'true'
+        run: python packaging/fetch_models.py --out build-models
+
+      - name: PyInstaller
+        run: python -m PyInstaller packaging/ImageFinder.spec --noconfirm --clean
+
+      - name: Add VC++ runtime (app-local) and models
+        shell: pwsh
+        run: |
+          $dist = "dist\ImageFinder"
+          foreach ($dll in "msvcp140.dll","msvcp140_1.dll","msvcp140_2.dll","vcruntime140.dll","vcruntime140_1.dll","concrt140.dll","vcomp140.dll") {
+            $src = Join-Path $env:WINDIR "System32\$dll"
+            if ((Test-Path $src) -and -not (Test-Path (Join-Path $dist $dll))) { Copy-Item $src $dist }
+          }
+          if ($env:BUNDLE_MODELS -eq 'true') {
+            New-Item -ItemType Directory -Force "$dist\models" | Out-Null
+            Copy-Item build-models\clip_* "$dist\models\"
+            Copy-Item build-models\yolov8s.pt "$dist\models\"
+          }
+          Get-ChildItem $dist | Select-Object Name, Length | Format-Table -AutoSize
+
+      - name: Smoke test frozen worker (index + search + doctor)
+        if: env.BUNDLE_MODELS == 'true'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $w = "dist\ImageFinder\ImageFinderWorker.exe"
+          # Ảnh chụp thư mục chương trình trước khi chạy -> phát hiện app ghi vào đó
+          $before = @{}; Get-ChildItem dist\ImageFinder -Recurse -File | ForEach-Object { $before[$_.FullName] = $_.LastWriteTimeUtc.Ticks }
+          $env:IMAGEFINDER_DATA_DIR = "$env:RUNNER_TEMP\ifdata"
+          python -c "from PIL import Image; import os; os.makedirs(r'$env:RUNNER_TEMP\pics\sub', exist_ok=True); [Image.new('RGB',(320,240),c).save(rf'$env:RUNNER_TEMP\pics\sub\{i}.jpg') for i,c in enumerate([(255,0,0),(0,255,0),(0,0,255),(250,250,250)])]"
+          & $w index --root "$env:RUNNER_TEMP\pics" --out "$env:RUNNER_TEMP\idx" --mode both --device cpu --batch-size 4
+          if ($LASTEXITCODE -ne 0) { throw "index failed: $LASTEXITCODE" }
+          & $w doctor check --index "$env:RUNNER_TEMP\idx"
+          if ($LASTEXITCODE -ne 0) { throw "doctor check failed" }
+          # Kế thừa bản portable cũ: config cũ + index -> sao chép sang thư mục mới
+          $old = "$env:RUNNER_TEMP\oldportable"
+          New-Item -ItemType Directory -Force $old | Out-Null
+          Copy-Item "$env:RUNNER_TEMP\idx" "$old\index" -Recurse
+          Set-Content "$old\imagefinder_config.ini" "[SCAN]`r`nimage_roots = $env:RUNNER_TEMP\pics`r`nbatch_size = 16`r`n[UI]`r`nport_range_start = 7999`r`n" -Encoding utf8
+          & $w doctor import --from $old --copy --index "$env:RUNNER_TEMP\idx2"
+          if ($LASTEXITCODE -ne 0) { throw "doctor import failed: $LASTEXITCODE" }
+          $reindex = & $w index --root "$env:RUNNER_TEMP\pics" --out "$env:RUNNER_TEMP\idx2" --mode both --device cpu
+          if ($LASTEXITCODE -ne 0) { throw "index on imported copy failed" }
+          if (-not ($reindex -match "^@@TOTAL 0$")) { $reindex; throw "imported index was re-indexed" }
+          $p = Start-Process -FilePath $w -ArgumentList @("search","--index","$env:RUNNER_TEMP\idx","--port","7861") -PassThru -NoNewWindow -RedirectStandardOutput "$env:RUNNER_TEMP\web.log"
+          $ok = $false
+          for ($i = 0; $i -lt 90; $i++) {
+            Start-Sleep -Seconds 2
+            try { $r = Invoke-WebRequest -UseBasicParsing http://127.0.0.1:7861/ -TimeoutSec 5; if ($r.StatusCode -eq 200) { $ok = $true; break } } catch {}
+            if ($p.HasExited) { break }
+          }
+          Get-Content "$env:RUNNER_TEMP\web.log" -ErrorAction SilentlyContinue | Select-Object -Last 40
+          Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue
+          if (-not $ok) { throw "search web UI did not start" }
+          # Không được ghi gì vào thư mục chương trình
+          $written = Get-ChildItem dist\ImageFinder -Recurse -File | Where-Object { $_.Name -notlike "*.pyc" -and ((-not $before.ContainsKey($_.FullName)) -or $before[$_.FullName] -ne $_.LastWriteTimeUtc.Ticks) }
+          if ($written) { $written | Format-Table FullName; throw "App wrote into its install directory" }
+
+      - name: Install Inno Setup
+        run: choco install innosetup -y --no-progress
+
+      - name: Build installer
+        shell: pwsh
+        run: |
+          & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" "/DAppVersion=${{ steps.ver.outputs.version }}" installer\ImageFinder.iss
+          if ($LASTEXITCODE -ne 0) { throw "ISCC failed" }
+
+      - name: Test per-user silent install / uninstall
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $setup = Get-ChildItem dist\ImageFinder-Setup-*.exe | Select-Object -First 1
+          $old = "$env:RUNNER_TEMP\oldportable_setup"
+          New-Item -ItemType Directory -Force "$old\index\global" | Out-Null
+          Set-Content "$old\imagefinder_config.ini" "[SCAN]`r`nbatch_size = 16`r`n" -Encoding utf8
+          $p = Start-Process $setup.FullName -ArgumentList "/VERYSILENT","/SUPPRESSMSGBOXES","/NORESTART","/TASKS=autostart,autostart\web","/LEGACYDIR=`"$old`"","/LOG=`"$env:RUNNER_TEMP\setup.log`"" -Wait -PassThru
+          if ($p.ExitCode -ne 0) { Get-Content "$env:RUNNER_TEMP\setup.log" -Tail 40; throw "setup exit $($p.ExitCode)" }
+          $marker = "$env:LOCALAPPDATA\ImageFinder\legacy_import.txt"
+          if (-not (Test-Path $marker)) { Get-Content "$env:RUNNER_TEMP\setup.log" -Tail 40; throw "legacy marker not written" }
+          $m = (Get-Content $marker -Encoding utf8 | Select-Object -First 1).Trim()
+          Write-Host "Legacy marker: $m"
+          if ($m -ne $old) { throw "legacy marker mismatch: $m" }
+          $app = "$env:LOCALAPPDATA\Programs\ImageFinder\ImageFinder.exe"
+          if (-not (Test-Path $app)) { throw "not installed per-user at $app" }
+          $run = (Get-ItemProperty "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run").ImageFinder
+          Write-Host "Run key: $run"
+          if ($run -notlike "*ImageFinder.exe*--autostart*") { throw "autostart registry value missing" }
+          Get-Content "$env:LOCALAPPDATA\ImageFinder\imagefinder_config.ini"
+          $un = "$env:LOCALAPPDATA\Programs\ImageFinder\unins000.exe"
+          $p = Start-Process $un -ArgumentList "/VERYSILENT","/SUPPRESSMSGBOXES" -Wait -PassThru
+          Start-Sleep -Seconds 3
+          if ((Get-ItemProperty "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run").ImageFinder) { throw "autostart not removed on uninstall" }
+
+      - uses: actions/upload-artifact@v6
+        with:
+          name: ImageFinder-Setup-${{ steps.ver.outputs.version }}
+          path: dist/ImageFinder-Setup-*.exe
+          retention-days: 14
+          compression-level: 0
+
+      - name: Release (tag)
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v3
+        with:
+          files: dist/ImageFinder-Setup-*.exe

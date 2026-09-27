@@ -2,20 +2,29 @@
 __pycache__/
 *.pyc
 .venv/
+.venv-build/
 venv/
+.pytest_cache/
 
 # Build
 build/
 dist/
 
-# Du lieu index (tao lai bang cach quet anh) - khop moi thu muc ten "index"
+# Du lieu index (tao lai bang cach quet anh)
 index/
 
-# Trong so model (ultralytics tu tai yolov8s.pt khi chay lan dau)
+# Trong so model (tu tai khi chay / khi build)
 *.pt
+models/
 
-# Config rieng cua may dang chay ban portable (chua duong dan o dia noi bo)
-image_finder_portable_cuda/imagefinder_config.ini
+# Cau hinh va du lieu rieng cua may (ban portable)
+imagefinder_config.ini
+logs/
+tmp/
+ultralytics/
+portable.txt
+.imagefinder.*
 
 # File tam
 *.bak*
+*.tmp

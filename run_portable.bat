@@ -1,45 +1,44 @@
 @echo off
+rem Chay Image Finder tu source (portable). Khong can quyen Admin:
+rem   - .venv duoc tao ngay trong thu muc nay (thu muc phai ghi duoc)
+rem   - Python cai cho rieng user (python.org > "Install for me only") la du.
 chcp 65001 >nul 2>&1
 setlocal enabledelayedexpansion
-where py >nul 2>nul
-if %errorlevel% neq 0 ( set "PYTHON=python" ) else ( set "PYTHON=py -3" )
+cd /d "%~dp0"
 
-if not exist .venv (
-  echo Creating virtual environment...
-  %PYTHON% -m venv .venv
-  if !errorlevel! neq 0 (
-    echo ERROR: Failed to create venv. Make sure Python is installed.
-    pause
-    exit /b 1
-  )
-)
-call .venv\Scripts\activate
-if %errorlevel% neq 0 (
-  echo ERROR: Failed to activate venv.
-  pause
-  exit /b 1
+set "PY="
+where py >nul 2>nul && set "PY=py -3"
+if not defined PY ( where python >nul 2>nul && set "PY=python" )
+if not defined PY (
+  echo [LOI] Khong tim thay Python 3. Cai Python 3.11+ tu python.org, chon "Install for me only".
+  pause & exit /b 1
 )
 
-python -m pip install --upgrade pip wheel setuptools
-if %errorlevel% neq 0 (
-  echo ERROR: pip upgrade failed.
-  pause
-  exit /b 1
+if not exist ".venv\Scripts\python.exe" (
+  echo Tao moi truong ao .venv ...
+  %PY% -m venv .venv || ( echo [LOI] Khong tao duoc .venv & pause & exit /b 1 )
+  set "FRESH=1"
+)
+set "VPY=.venv\Scripts\python.exe"
+
+rem Chi cai thu vien khi moi tao venv hoac requirements.txt thay doi.
+set "STAMP=.venv\.requirements.stamp"
+fc /b requirements.txt "%STAMP%" >nul 2>nul || set "FRESH=1"
+if defined FRESH (
+  "%VPY%" -m pip install --upgrade pip wheel setuptools || goto :pipfail
+  "%VPY%" -m pip install --index-url https://download.pytorch.org/whl/cpu torch torchvision || goto :pipfail
+  "%VPY%" -m pip install -r requirements.txt || goto :pipfail
+  copy /y requirements.txt "%STAMP%" >nul
 )
 
-pip install --index-url https://download.pytorch.org/whl/cpu torch torchvision
-if %errorlevel% neq 0 (
-  echo ERROR: torch install failed.
-  pause
-  exit /b 1
+if exist ".venv\Scripts\pythonw.exe" (
+  start "" ".venv\Scripts\pythonw.exe" ImageFinder.pyw %*
+) else (
+  "%VPY%" ImageFinder.pyw %*
 )
+exit /b 0
 
-pip install -r requirements.txt
-if %errorlevel% neq 0 (
-  echo ERROR: requirements install failed.
-  pause
-  exit /b 1
-)
-
-python launcher_gui.py
-exit
+:pipfail
+echo [LOI] Cai thu vien that bai. Kiem tra Internet / proxy roi chay lai.
+pause
+exit /b 1
