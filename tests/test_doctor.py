@@ -30,3 +30,11 @@ def test_check_and_repair(tmp_path):
     assert faiss.read_index(str(g / "index.faiss")).ntotal == 3
     assert list((root / "backups").iterdir())
     assert doctor.check(root) is True
+
+
+def test_check_empty_objects_dir_is_ok(tmp_path):
+    root = tmp_path / "index"
+    _legacy_index(root, 1, [{"path": "C:/a.jpg"}])
+    (root / "objects").mkdir()
+    (root / "objects" / "processed.jsonl").write_text('{"path": "C:/a.jpg"}\n')
+    assert doctor.check(root) is True

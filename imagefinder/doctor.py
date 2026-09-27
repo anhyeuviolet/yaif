@@ -65,7 +65,7 @@ def check(index_root: Path) -> bool:
             continue
         found = True
         c = _raw_counts(folder, meta_name)
-        aligned = c["index"] == c["records"]
+        aligned = (c["index"] or 0) == c["records"]
         _log(f"[{sub}] vector={c['index']}  metadata={c['records']}  dòng hỏng={c['invalid']}  "
              f"chunk cũ={c['chunks']}  file tạm={c['tmp']}  -> {'OK' if aligned else 'LỆCH'}")
         if not aligned or c["invalid"] or c["chunks"]:
