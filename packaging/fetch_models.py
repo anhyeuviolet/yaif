@@ -54,6 +54,11 @@ def fetch_yolo(out: Path) -> Path:
 
 
 def main() -> int:
+    for stream in (sys.stdout, sys.stderr):  # console Windows mặc định cp1252
+        try:
+            stream.reconfigure(encoding="utf-8", errors="replace")
+        except Exception:
+            pass
     ap = argparse.ArgumentParser()
     ap.add_argument("--out", required=True)
     ap.add_argument("--cache", default=None)
