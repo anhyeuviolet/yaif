@@ -96,8 +96,13 @@ def test_cloud_only_files_skipped_not_pruned(tmp_path, library, fake_embedder, m
     # 2 ảnh đã index bị "Free up space" + 1 ảnh mới chỉ có trên mây.
     from conftest import make_image
     new = make_image(lib / "c" / "cloud.jpg", (5, 5, 250))
-    cloud = {os.stat(files[0]).st_ino, os.stat(files[1]).st_ino, os.stat(new).st_ino}
-    monkeypatch.setattr(indexer, "is_placeholder", lambda st: st.st_ino in cloud)
+    # Đánh dấu bằng mtime riêng (DirEntry.stat() trên Windows không có st_ino).
+    cloud = set()
+    orig = {f: os.stat(f).st_mtime for f in files[:2]}
+    for i, f in enumerate((files[0], files[1], new)):
+        os.utime(f, (1_000_000 + i, 1_000_000 + i))
+        cloud.add(1_000_000 + i)
+    monkeypatch.setattr(indexer, "is_placeholder", lambda st: int(st.st_mtime) in cloud)
     loaded = []
     real = indexer.load_image
     monkeypatch.setattr(indexer, "load_image", lambda p, *a, **k: (loaded.append(p), real(p, *a, **k))[1])
@@ -109,6 +114,8 @@ def test_cloud_only_files_skipped_not_pruned(tmp_path, library, fake_embedder, m
     assert path_key(files[0]) in keys and path_key(files[1]) in keys  # không bị prune
     assert any("chỉ có trên mây" in m for m in msgs)
 
+    for f, mt in orig.items():  # file thật không đổi mtime khi bị "Free up space"
+        os.utime(f, (mt, mt))
     st = run_indexing([str(lib)], out, Options(mode="global", download_cloud=True), fake_embedder,
                       log=lambda m: None)
     assert st["global_added"] == 1 and loaded == [str(new)]
