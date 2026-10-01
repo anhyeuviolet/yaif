@@ -11,6 +11,14 @@ on:
         description: "Đóng gói sẵn model CLIP + YOLO vào bản cài (không cần Internet trên máy đích)"
         type: boolean
         default: true
+      release_tag:
+        description: "Phát hành release với tag này (vd v2.0.0), tag tạo trên nhánh release_target. Để trống = chỉ build."
+        type: string
+        default: ""
+      release_target:
+        description: "Nhánh/commit để gắn tag khi phát hành"
+        type: string
+        default: "main"
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -33,6 +41,8 @@ jobs:
   build:
     needs: tests
     runs-on: windows-latest
+    permissions:
+      contents: write  # tạo release / tag
     timeout-minutes: 90
     env:
       BUNDLE_MODELS: ${{ github.event_name != 'workflow_dispatch' || inputs.bundle_models }}
@@ -169,8 +179,12 @@ jobs:
           retention-days: 14
           compression-level: 0
 
-      - name: Release (tag)
-        if: startsWith(github.ref, 'refs/tags/v')
+      - name: Release
+        if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.release_tag != '')
         uses: softprops/action-gh-release@v3
         with:
+          tag_name: ${{ github.event_name == 'workflow_dispatch' && inputs.release_tag || github.ref_name }}
+          target_commitish: ${{ github.event_name == 'workflow_dispatch' && inputs.release_target || github.sha }}
+          name: Image Finder ${{ github.event_name == 'workflow_dispatch' && inputs.release_tag || github.ref_name }}
+          generate_release_notes: true
           files: dist/ImageFinder-Setup-*.exe
