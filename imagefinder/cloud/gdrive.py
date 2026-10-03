@@ -18,7 +18,6 @@
 
 from __future__ import annotations
 
-import importlib
 import re
 import threading
 from collections import deque
@@ -26,6 +25,11 @@ from datetime import datetime, timezone
 from typing import Dict, List, Optional
 from urllib.parse import quote
 
+from . import clients as _clients
+from . import http as _http
+from . import oauth as _oauth
+from . import registry as _registry
+from . import tokens as _tokens
 from . import (
     CloudAuthError,
     CloudError,
@@ -38,30 +42,6 @@ from . import (
 )
 
 
-class _LazyModule:
-    """Nạp module con khi dùng lần đầu (để import gdrive không phụ thuộc thứ tự, và
-    test có thể ``monkeypatch.setattr(gdrive._http, "request", fake)``)."""
-
-    def __init__(self, name: str):
-        self.__dict__["_name"] = name
-        self.__dict__["_mod"] = None
-
-    def _load(self):
-        mod = self.__dict__["_mod"]
-        if mod is None:
-            mod = importlib.import_module(self.__dict__["_name"], __package__)
-            self.__dict__["_mod"] = mod
-        return mod
-
-    def __getattr__(self, item):
-        return getattr(self._load(), item)
-
-
-_http = _LazyModule(".http")
-_oauth = _LazyModule(".oauth")
-_tokens = _LazyModule(".tokens")
-_clients = _LazyModule(".clients")
-_registry = _LazyModule(".registry")
 
 SCHEME = "gdrive"
 API = "https://www.googleapis.com/drive/v3"
