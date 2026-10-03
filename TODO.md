@@ -92,6 +92,7 @@ cũ, nhập cài đặt, chạy check → đề xuất repair/verify. Test: `tes
 - [x] Không coi file placeholder bị bỏ qua là "đã xoá" (không prune).
 - [ ] (Tuỳ chọn, sau) Index trực tiếp qua API (Microsoft Graph / Google Drive API) cho
       máy không cài client đồng bộ — cần OAuth, lưu token trong Credential Manager.
+      Google Drive: xem mục 4. OneDrive (Microsoft Graph): chưa lên kế hoạch.
 
 **Đã làm:** `imagefinder/netdrive.py` (WNetAddConnection2W không gán ký tự ổ, CredWriteW —
 target là *tên server* không kèm `\\`, đúng dạng Windows tự tra khi kết nối lại —,
@@ -124,3 +125,53 @@ tải về khi index ở chế độ mặc định; tất cả chạy bằng tà
       triển trước không tải được model).
 - [x] Nâng các action GitHub lên bản chạy Node 24 (checkout@v5, setup-python@v6, cache@v5,
       upload-artifact@v6, action-gh-release@v3).
+
+---
+
+## 4. Kết nối thẳng Google Drive qua API
+
+**Mục tiêu:** index ảnh trên Google Drive mà không cần cài Google Drive for desktop, không
+cần map ổ (kiểu RaiDrive nhưng không gắn ổ đĩa). Đăng nhập Google một lần trong app, chọn
+thư mục Drive, app tự liệt kê và đọc ảnh qua API. Vẫn chạy bằng tài khoản User thường.
+
+**Hiện trạng:** mục 2b chỉ dò thư mục do client đồng bộ tạo trên máy
+(`imagefinder/clouddrives.py`). Không có client thì không index được Drive.
+
+**Cách làm:** phiên sau **research trước, chưa viết code**. Ghi kết quả research vào mục
+này rồi mới làm.
+
+### 4a. Research (làm trước)
+- [ ] OAuth cho app desktop: luồng *installed app* (loopback `127.0.0.1` + PKCE). Client ID
+      / secret nhúng trong exe có ổn không (Google coi secret của app desktop là không bí
+      mật). Thư viện: `google-auth-oauthlib` hay tự viết cho nhẹ bản đóng gói.
+- [ ] Phạm vi quyền (scope): `drive.readonly` là scope *restricted* → app công khai cần
+      Google xác minh + đánh giá bảo mật. So sánh với `drive.file` (chỉ file app mở qua
+      Picker — có dùng được để index cả thư mục không?). Chế độ *Testing* (tối đa 100
+      user, token hết hạn sau 7 ngày) có đủ dùng nội bộ không. Phương án cho user tự tạo
+      OAuth client riêng.
+- [ ] Liệt kê file: `files.list` lọc `mimeType contains 'image/'`, duyệt cây thư mục hay
+      truy vấn phẳng; Shared drives (`supportsAllDrives`, `includeItemsFromAllDrives`);
+      file được chia sẻ với tôi; shortcut.
+- [ ] Cập nhật tăng dần: `changes.getStartPageToken` / `changes.list` thay vì quét lại;
+      dùng `md5Checksum`, `modifiedTime`, `id` làm khoá nhận diện file (thay hash nội dung?).
+- [ ] Tiết kiệm băng thông: `thumbnailLink` (cỡ `=s512`?) có đủ cho CLIP 224px và YOLO
+      không, hay phải tải bản gốc. Thumbnail có hết hạn / cần token không. Đo chất lượng
+      tìm kiếm thumbnail so với ảnh gốc.
+- [ ] Giới hạn API (quota / user / 100 giây), xử lý lỗi 403 `rateLimitExceeded`, 429,
+      backoff; số luồng tải song song hợp lý.
+- [ ] Lưu token: refresh token vào Windows Credential Manager (`CredWriteW`, đã có trong
+      `imagefinder/netdrive.py`), giới hạn kích thước blob 2560 byte.
+- [ ] Hiển thị kết quả: trang Gradio cần ảnh xem trước — dùng cache thumbnail trên đĩa
+      (`%LOCALAPPDATA%\ImageFinder\cache`) hay tải theo yêu cầu; mở ảnh gốc = mở
+      `webViewLink` trong trình duyệt.
+- [ ] Kích thước exe tăng thêm bao nhiêu khi thêm thư viện Google.
+
+### 4b. Làm (sau khi research xong)
+- [ ] Kiểu nguồn ảnh mới trong index (ví dụ `gdrive://<fileId>`), không phá index hiện có.
+- [ ] Giao diện: nút **"Kết nối Google Drive…"**, đăng nhập, chọn thư mục, ngắt kết nối.
+- [ ] Indexer đọc ảnh qua API; mất mạng / token hết hạn thì không prune (giống ổ mạng rớt).
+- [ ] Test với API giả lập; kiểm thử thật với một tài khoản Google.
+
+**Tiêu chí xong:** máy không cài Google Drive for desktop → đăng nhập Google trong app →
+chọn thư mục → index → tìm được ảnh, xem trước và mở được ảnh gốc; khởi động lại máy vẫn
+không phải đăng nhập lại; cập nhật index chỉ tải ảnh mới.
