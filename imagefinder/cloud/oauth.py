@@ -14,6 +14,8 @@ import http.server
 import logging
 import re
 import secrets
+import select
+import socket
 import threading
 import time
 import urllib.parse
@@ -28,6 +30,7 @@ from . import tokens
 log = logging.getLogger(__name__)
 
 EXPIRED_MSG = "Phiên đăng nhập đã hết hạn hoặc bị thu hồi — hãy đăng nhập lại."
+LOGGED_OUT_MSG = "Tài khoản đã đăng xuất — hãy đăng nhập lại."
 
 
 @dataclass
@@ -135,6 +138,22 @@ class _Server(http.server.HTTPServer):
     result: Optional[Dict[str, str]] = None
 
 
+class _Server6(_Server):
+    address_family = socket.AF_INET6
+
+
+def _listen_ipv6(port: int, state: str) -> Optional[_Server]:
+    """Nghe thêm [::1]:port (cố gắng): trình duyệt phân giải 'localhost' ra ::1 trước thì
+    kết nối được ngay thay vì chờ thử lại 127.0.0.1. Lỗi (không có IPv6, cổng bận) -> None."""
+    try:
+        s = _Server6(("::1", port), _Handler)
+    except (OSError, ValueError):
+        return None
+    s.expected_state = state
+    s.timeout = 0.25
+    return s
+
+
 def _pkce() -> tuple:
     verifier = secrets.token_urlsafe(64)
     digest = hashlib.sha256(verifier.encode("ascii")).digest()
@@ -182,6 +201,11 @@ def authorize_interactive(client: OAuthClient, open_browser: Optional[Callable[[
     srv = _Server(("127.0.0.1", 0), _Handler)
     srv.expected_state = state
     srv.timeout = 0.25
+    servers = [srv]
+    if client.redirect_host == "localhost":
+        srv6 = _listen_ipv6(srv.server_address[1], state)
+        if srv6 is not None:
+            servers.append(srv6)
     try:
         redirect_uri = f"http://{client.redirect_host}:{srv.server_address[1]}/"
         params = {
@@ -201,15 +225,18 @@ def authorize_interactive(client: OAuthClient, open_browser: Optional[Callable[[
         log.info("Mở trình duyệt đăng nhập %s", client.name)
         open_browser(url)
         deadline = time.monotonic() + timeout
-        while srv.result is None:
+        while all(s.result is None for s in servers):
             if cancel is not None and cancel.is_set():
                 raise CloudAuthError("Đã huỷ đăng nhập.")
             if time.monotonic() > deadline:
                 raise CloudAuthError("Hết thời gian chờ đăng nhập trong trình duyệt.")
-            srv.handle_request()
-        q = srv.result
+            ready, _, _ = select.select(servers, [], [], 0.25)
+            for s in ready:
+                s.handle_request()
+        q = next(s.result for s in servers if s.result is not None)
     finally:
-        srv.server_close()
+        for s in servers:
+            s.server_close()
     if "error" in q:
         if q["error"] == "state_mismatch":
             raise CloudAuthError(q["error_description"])
@@ -255,20 +282,54 @@ class TokenSession:
         self._lock = threading.Lock()
         self._refreshed_at = 0.0
 
+    def _valid(self) -> bool:
+        return bool(self.data.get("access_token")) and \
+            float(self.data.get("expires_at") or 0) > time.time()
+
+    def _stored(self) -> Dict:
+        """Token trên đĩa (tiến trình khác có thể đã làm mới / đăng xuất)."""
+        d = tokens.load(self.scheme, self.account)
+        if d is None:
+            raise CloudAuthError(LOGGED_OUT_MSG)
+        return d
+
+    def _adopt(self, stored: Dict) -> bool:
+        """Dùng token trên đĩa nếu refresh token khác bản trong bộ nhớ (tiến trình khác đã
+        làm mới — Microsoft xoay vòng refresh token, bản cũ sẽ không dùng được)."""
+        rt = stored.get("refresh_token")
+        if not rt or rt == self.data.get("refresh_token"):
+            return False
+        self.data = dict(stored)
+        return True
+
     def __call__(self, force_refresh: bool = False) -> str:
         with self._lock:
             tok = self.data.get("access_token")
             fresh = time.monotonic() - self._refreshed_at < self.MIN_REFRESH_INTERVAL
-            valid = tok and float(self.data.get("expires_at") or 0) > time.time()
-            if valid and (not force_refresh or (fresh and self._refreshed_at)):
+            if self._valid() and (not force_refresh or (fresh and self._refreshed_at)):
                 return tok
+            if self._adopt(self._stored()) and self._valid() \
+                    and self.data.get("access_token") != tok:
+                self._refreshed_at = time.monotonic()
+                return self.data["access_token"]
             rt = self.data.get("refresh_token")
             if not rt:
                 raise CloudAuthError(EXPIRED_MSG)
-            new = refresh(self.client, rt)
+            try:
+                new = refresh(self.client, rt)
+            except CloudAuthError:
+                # Có thể tiến trình khác vừa làm mới (refresh token cũ bị thu hồi).
+                if not self._adopt(self._stored()):
+                    raise
+                if self._valid() and self.data.get("access_token") != tok:
+                    self._refreshed_at = time.monotonic()
+                    return self.data["access_token"]
+                new = refresh(self.client, self.data["refresh_token"])
             self.data.update(new)
             self.data.pop("id_token", None)
             self._refreshed_at = time.monotonic()
+            if not tokens.exists(self.scheme, self.account):
+                raise CloudAuthError(LOGGED_OUT_MSG)  # đăng xuất trong lúc làm mới: không lưu
             try:
                 tokens.save(self.scheme, self.account, self.data)
             except OSError as e:

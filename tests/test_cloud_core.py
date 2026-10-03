@@ -291,8 +291,9 @@ def test_token_session_refresh_and_rotation(monkeypatch):
 
     monkeypatch.setattr(http, "request", fake)
     client = _client(name="microsoft", client_secret="", scopes=["offline_access", "Files.Read"])
-    s = oauth.TokenSession(client, "onedrive", "a@b.com",
-                           {"access_token": "old", "refresh_token": "RT0", "expires_at": 0})
+    data = {"access_token": "old", "refresh_token": "RT0", "expires_at": 0}
+    tokens.save("onedrive", "a@b.com", data)
+    s = oauth.TokenSession(client, "onedrive", "a@b.com", data)
     assert s() == "AT1"
     assert posts[0]["refresh_token"] == "RT0" and posts[0]["scope"] == "offline_access Files.Read"
     assert "client_secret" not in posts[0]
@@ -306,6 +307,7 @@ def test_token_session_refresh_and_rotation(monkeypatch):
 def test_token_session_keeps_refresh_token(monkeypatch):
     monkeypatch.setattr(http, "request",
                         lambda *a, **k: {"access_token": "N", "expires_in": 3600})
+    tokens.save("gdrive", "x@y.com", {"refresh_token": "KEEP"})
     s = oauth.TokenSession(_client(), "gdrive", "x@y.com", {"refresh_token": "KEEP"})
     assert s() == "N"
     assert tokens.load("gdrive", "x@y.com")["refresh_token"] == "KEEP"
@@ -313,9 +315,208 @@ def test_token_session_keeps_refresh_token(monkeypatch):
         oauth.TokenSession(_client(), "gdrive", "z@y.com", {})()
 
 
+def _rotating(monkeypatch, fail=()):
+    """Máy chủ token giả: refresh token xoay vòng; token trong ``fail`` bị từ chối."""
+    posts = []
+
+    def fake(method, url, **kw):
+        rt = kw["data"]["refresh_token"]
+        posts.append(rt)
+        if rt in fail:
+            e = CloudError("revoked")
+            e.status, e.reason = 400, "invalid_grant"
+            raise e
+        return {"access_token": "AT-" + rt, "refresh_token": rt + "+", "expires_in": 3600}
+
+    monkeypatch.setattr(http, "request", fake)
+    return posts
+
+
+def test_token_session_logout_in_other_process(monkeypatch):
+    posts = _rotating(monkeypatch)
+    data = {"access_token": "old", "refresh_token": "RT0", "expires_at": 0}
+    tokens.save("onedrive", "a@b.com", data)
+    s = oauth.TokenSession(_client(name="microsoft"), "onedrive", "a@b.com", data)
+    tokens.delete("onedrive", "a@b.com")            # launcher đăng xuất
+    with pytest.raises(CloudAuthError, match="đăng xuất"):
+        s()
+    assert posts == [] and tokens.load("onedrive", "a@b.com") is None
+
+    # Đăng xuất đúng lúc đang làm mới -> không ghi lại file token.
+    tokens.save("onedrive", "a@b.com", data)
+    monkeypatch.setattr(oauth, "refresh", lambda c, rt: (
+        tokens.delete("onedrive", "a@b.com"),
+        {"access_token": "N", "refresh_token": "RTN", "expires_at": time.time() + 999})[1])
+    with pytest.raises(CloudAuthError, match="đăng xuất"):
+        s()
+    assert tokens.load("onedrive", "a@b.com") is None
+
+
+def test_token_session_adopts_token_refreshed_elsewhere(monkeypatch):
+    posts = _rotating(monkeypatch)
+    old = {"access_token": "old", "refresh_token": "RT0", "expires_at": 0}
+    tokens.save("onedrive", "a@b.com", old)
+    s = oauth.TokenSession(_client(name="microsoft"), "onedrive", "a@b.com", old)
+    # Tiến trình khác đã làm mới (refresh token xoay vòng) và token còn hạn.
+    tokens.save("onedrive", "a@b.com", {"access_token": "OTHER", "refresh_token": "RT1",
+                                        "expires_at": time.time() + 999})
+    assert s() == "OTHER" and posts == []
+    # Token trên đĩa hết hạn -> làm mới bằng refresh token mới nhất.
+    tokens.save("onedrive", "a@b.com", {"access_token": "X", "refresh_token": "RT2",
+                                        "expires_at": 0})
+    s.data["expires_at"] = 0
+    assert s() == "AT-RT2" and posts == ["RT2"]
+    assert tokens.load("onedrive", "a@b.com")["refresh_token"] == "RT2+"
+
+
+def test_token_session_retries_with_stored_token_after_auth_error(monkeypatch):
+    posts = _rotating(monkeypatch, fail={"RT0"})
+    old = {"access_token": "old", "refresh_token": "RT0", "expires_at": 0}
+    tokens.save("onedrive", "a@b.com", old)
+    s = oauth.TokenSession(_client(name="microsoft"), "onedrive", "a@b.com", old)
+    real_refresh = oauth.refresh
+
+    def racing(c, rt):  # tiến trình khác làm mới ngay trước khi ta gửi RT0
+        if rt == "RT0":
+            tokens.save("onedrive", "a@b.com", {"refresh_token": "RT1", "expires_at": 0})
+        return real_refresh(c, rt)
+
+    monkeypatch.setattr(oauth, "refresh", racing)
+    assert s() == "AT-RT1" and posts == ["RT0", "RT1"]
+    assert tokens.load("onedrive", "a@b.com")["refresh_token"] == "RT1+"
+    # Không có bản mới hơn trên đĩa -> lỗi được ném ra, không thử lại.
+    posts.clear()
+    monkeypatch.setattr(oauth, "refresh", real_refresh)
+    tokens.save("onedrive", "a@b.com", {"refresh_token": "RT0", "expires_at": 0})
+    s.data = dict(old)
+    with pytest.raises(CloudAuthError):
+        s()
+    assert posts == ["RT0"]
+
+
+def test_registry_drops_provider_after_logout(monkeypatch):
+    from imagefinder.cloud import registry
+    made = []
+    monkeypatch.setattr(registry, "_default_factory",
+                        lambda scheme: lambda acct: made.append(acct) or object())
+    registry.clear()
+    tokens.save("gdrive", "a@b.com", {"refresh_token": "r"})
+    p = registry.get_provider("gdrive", "A@b.com")
+    assert registry.get_provider("gdrive", "a@b.com") is p and len(made) == 1
+    tokens.delete("gdrive", "a@b.com")  # đăng xuất ở tiến trình khác
+    p2 = registry.get_provider("gdrive", "a@b.com")
+    assert p2 is not p and len(made) == 2
+    registry.clear()
+
+
+def test_authorize_localhost_also_listens_ipv6(monkeypatch):
+    import socket
+    if not socket.has_ipv6:
+        pytest.skip("không có IPv6")
+    try:
+        with socket.socket(socket.AF_INET6) as t:
+            t.bind(("::1", 0))
+    except OSError:
+        pytest.skip("không có ::1")
+    monkeypatch.setattr(http, "request", lambda *a, **k: {"access_token": "AT", "expires_in": 9})
+    seen = {}
+
+    def params(q):
+        return {"code": "C", "state": q["state"]}
+
+    def open_browser(url):
+        q = dict(urllib.parse.parse_qsl(urllib.parse.urlsplit(url).query))
+        port = urllib.parse.urlsplit(q["redirect_uri"]).port
+        assert q["redirect_uri"].startswith("http://localhost:")
+        target = f"http://[::1]:{port}/?" + urllib.parse.urlencode(params(q))
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+        def go():
+            seen["page"] = opener.open(target, timeout=5).read().decode()
+
+        threading.Thread(target=go, daemon=True).start()
+
+    tok = oauth.authorize_interactive(_client(redirect_host="localhost"),
+                                      open_browser=open_browser, timeout=10)
+    assert tok["access_token"] == "AT"
+
+
+def test_authorize_answers_on_second_listener(monkeypatch):
+    """Vòng chờ phục vụ cả listener phụ ([::1] — giả bằng một cổng 127.0.0.1 khác)."""
+    monkeypatch.setattr(http, "request", lambda *a, **k: {"access_token": "AT", "expires_in": 9})
+    extra = {}
+
+    def fake_listen(port, state):
+        srv = oauth._Server(("127.0.0.1", 0), oauth._Handler)
+        srv.expected_state, srv.timeout = state, 0.25
+        extra["port"] = srv.server_address[1]
+        return srv
+
+    monkeypatch.setattr(oauth, "_listen_ipv6", fake_listen)
+
+    def open_browser(url):
+        q = dict(urllib.parse.parse_qsl(urllib.parse.urlsplit(url).query))
+        target = f"http://127.0.0.1:{extra['port']}/?" + urllib.parse.urlencode(
+            {"code": "C", "state": q["state"]})
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        threading.Thread(target=lambda: opener.open(target, timeout=5).read(), daemon=True).start()
+
+    tok = oauth.authorize_interactive(_client(redirect_host="localhost"),
+                                      open_browser=open_browser, timeout=10)
+    assert tok["access_token"] == "AT"
+
+
 # ---------------------------------------------------------------------------
 # tokens
 # ---------------------------------------------------------------------------
+def test_tokens_concurrent_saves_unique_tmp():
+    errs = []
+
+    def worker(n):
+        try:
+            for i in range(20):
+                tokens.save("gdrive", "c@d.com", {"refresh_token": f"{n}-{i}"})
+        except Exception as e:  # noqa: BLE001
+            errs.append(e)
+
+    ts = [threading.Thread(target=worker, args=(n,)) for n in range(4)]
+    for t in ts:
+        t.start()
+    for t in ts:
+        t.join()
+    assert not errs and tokens.load("gdrive", "c@d.com")["refresh_token"].endswith("-19")
+    assert not list(tokens._dir("gdrive").glob("*.tmp"))
+
+
+def test_tokens_save_retries_replace(monkeypatch):
+    calls = []
+    real = tokens.os.replace
+
+    def flaky(a, b):
+        calls.append(a)
+        if len(calls) < 3:
+            raise PermissionError("đang bị khoá")
+        return real(a, b)
+
+    monkeypatch.setattr(tokens.os, "replace", flaky)
+    monkeypatch.setattr(tokens.time, "sleep", lambda s: None)
+    tokens.save("gdrive", "c@d.com", {"refresh_token": "s"})
+    assert len(calls) == 3 and tokens.load("gdrive", "c@d.com") == {"refresh_token": "s"}
+
+    calls.clear()
+
+    def locked(a, b):
+        calls.append(a)
+        raise PermissionError("x")
+
+    monkeypatch.setattr(tokens.os, "replace", locked)
+    with pytest.raises(PermissionError):
+        tokens.save("gdrive", "c@d.com", {"refresh_token": "t"})
+    assert len(calls) == tokens._REPLACE_TRIES
+    assert not list(tokens._dir("gdrive").glob("*.tmp"))
+    assert tokens.load("gdrive", "c@d.com") == {"refresh_token": "s"}
+
+
 def test_tokens_roundtrip():
     assert tokens.load("gdrive", "a@b.com") is None
     assert tokens.list_accounts("gdrive") == []

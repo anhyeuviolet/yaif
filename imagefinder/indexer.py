@@ -67,6 +67,9 @@ class ScanResult:
     failed_dirs: List[str] = field(default_factory=list)
     cloud_only: Set[str] = field(default_factory=set)  # key file "chỉ có trên mây" bị bỏ qua
     cloud: Dict[str, CloudFile] = field(default_factory=dict)  # key URI -> file trên mây (API)
+    # (scheme, account, item_ref) -> URI đã nhận: các root lồng nhau (cha + con) cùng
+    # thấy một file -> chỉ giữ URI của root xuất hiện trước (thứ tự trong cấu hình).
+    cloud_items: Dict[Tuple[str, str, str], str] = field(default_factory=dict)
 
     def prunable(self, path: str) -> bool:
         """Có chắc chắn file này đã bị xoá không (nằm trong root quét được và
@@ -119,6 +122,9 @@ def scan_cloud_root(root: str, res: ScanResult, stop: threading.Event, log: Log 
     for f in lr.files:
         try:
             p = file_uri(u.scheme, u.account, u.root_ref, f.item_ref, f.name)
+            ik = (u.scheme, u.account.lower(), f.item_ref)
+            if res.cloud_items.setdefault(ik, p) != p:
+                continue  # đã có qua root khác (root lồng nhau) -> không index lần hai
             if p not in res.files:
                 res.files[p] = (p, int(f.mtime or 0), int(f.size or 0))
                 res.cloud[p] = f

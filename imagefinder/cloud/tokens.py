@@ -18,6 +18,8 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import tempfile
+import time
 from pathlib import Path
 from typing import Dict, List, Optional
 
@@ -26,6 +28,7 @@ from .. import paths
 IS_WINDOWS = os.name == "nt"
 MAGIC = b"IFDPAPI1\n"  # tiền tố file đã mã hoá DPAPI
 _ENTROPY = b"ImageFinder-cloud-v1"
+_REPLACE_TRIES = 5
 
 
 def _dir(scheme: str) -> Path:
@@ -102,19 +105,28 @@ def save(scheme: str, account: str, data: Dict) -> None:
     payload = json.dumps({"account": account.strip().lower(), "data": data},
                          ensure_ascii=False).encode("utf-8")
     blob = _protect(payload)
-    tmp = p.with_suffix(".tmp")
-    fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_BINARY", 0),
-                 0o600)
+    # Tên tạm riêng cho mỗi lần lưu: nhiều tiến trình / luồng lưu cùng lúc không ghi đè
+    # file tạm của nhau (mkstemp tạo file quyền 0600).
+    fd, tmp_name = tempfile.mkstemp(prefix=p.stem + ".", suffix=".tmp", dir=str(p.parent))
+    tmp = Path(tmp_name)
     try:
         with os.fdopen(fd, "wb") as f:
             f.write(blob)
+        for attempt in range(_REPLACE_TRIES):
+            try:
+                os.replace(tmp, p)
+                break
+            except PermissionError:
+                # Windows: file đích đang được tiến trình khác mở / thay -> thử lại.
+                if attempt == _REPLACE_TRIES - 1:
+                    raise
+                time.sleep(0.05 * (attempt + 1))
     except BaseException:
         try:
             tmp.unlink()
         except OSError:
             pass
         raise
-    os.replace(tmp, p)
 
 
 def _read(p: Path) -> Optional[Dict]:
@@ -135,6 +147,11 @@ def load(scheme: str, account: str) -> Optional[Dict]:
     if d is None or str(d["account"]).lower() != account.strip().lower():
         return None
     return d["data"]
+
+
+def exists(scheme: str, account: str) -> bool:
+    """Còn file token (chưa đăng xuất) không — rẻ, không giải mã."""
+    return _file(scheme, account).is_file()
 
 
 def delete(scheme: str, account: str) -> None:

@@ -9,6 +9,7 @@ import threading
 from typing import Callable, Dict, Tuple
 
 from . import CloudAuthError, CloudURI, Provider
+from . import tokens as _tokens
 
 Factory = Callable[[str], Provider]
 
@@ -39,8 +40,12 @@ def get_provider(scheme: str, account: str) -> Provider:
     key = (scheme, account.lower())
     with _lock:
         p = _cache.get(key)
+        custom = scheme in _factories
         if p is not None:
-            return p
+            # Tiến trình khác (launcher) đã đăng xuất -> bỏ provider đã nhớ.
+            if custom or _tokens.exists(scheme, account.lower()):
+                return p
+            del _cache[key]
         factory = _factories.get(scheme) or _default_factory(scheme)
     p = factory(account.lower())
     if p is None:

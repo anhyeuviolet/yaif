@@ -333,6 +333,40 @@ def test_login_logout(graph, monkeypatch):
     assert deleted == [("onedrive", acct)] and cleared
 
 
+@pytest.mark.parametrize("me,want", [
+    ({"mail": "Guest@Gmail.com", "userPrincipalName": "guest_gmail.com#EXT#@t.onmicrosoft.com"},
+     "guest@gmail.com"),
+    ({"mail": None, "userPrincipalName": "Guest_Gmail.com#EXT#@t.onmicrosoft.com"},
+     "guest_gmail.com%23ext%23@t.onmicrosoft.com"),
+    ({"mail": "a/b|c@x.com"}, "a%2fb%7cc@x.com"),
+])
+def test_login_account_normalized(monkeypatch, me, want):
+    saved = {}
+    monkeypatch.setattr(onedrive, "_http", SimpleNamespace(request=lambda *a, **k: me))
+    monkeypatch.setattr(onedrive, "_clients", SimpleNamespace(microsoft_client=lambda: object()))
+    monkeypatch.setattr(onedrive, "_oauth", SimpleNamespace(
+        authorize_interactive=lambda c, **kw: {"refresh_token": "RT", "access_token": "AT"}))
+    monkeypatch.setattr(onedrive, "_tokens", SimpleNamespace(
+        save=lambda s, a, d: saved.__setitem__(a, d)))
+    monkeypatch.setattr(onedrive, "_registry", SimpleNamespace(clear=lambda: None))
+    acct = OneDriveProvider.login()
+    assert acct == want and list(saved) == [want]
+    assert not any(c in acct for c in "#/|")
+    from imagefinder.cloud import CloudURI, root_uri
+    assert CloudURI.parse(root_uri("onedrive", acct, "d~i", label="OneDrive")).account == acct
+
+
+def test_mtime_prefers_file_system_info(graph, prov):
+    it = image("P!1", "a.jpg")
+    it["fileSystemInfo"] = {"lastModifiedDateTime": "1970-01-01T00:01:00Z"}
+    graph.children[(P_DRIVE, P_ROOT)] = [it, image("P!2", "b.jpg")]
+    by = {f.name: f for f in prov.list_images(f"{P_DRIVE}~{P_ROOT}").files}
+    assert by["a.jpg"].mtime == 60 and by["b.jpg"].mtime == 1714558830
+    sel = next(c[1]["$select"] for c in graph.calls if "$select" in c[1]
+               and "children" in c[0])
+    assert "fileSystemInfo" in sel.split(",")
+
+
 def test_login_requires_refresh_token(monkeypatch):
     monkeypatch.setattr(onedrive, "_clients", SimpleNamespace(microsoft_client=lambda: object()))
     monkeypatch.setattr(onedrive, "_oauth", SimpleNamespace(

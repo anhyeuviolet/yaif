@@ -54,6 +54,7 @@ class FakeDrive:
         self.downloads = []
         self.download_fail = set()
         self.thumb_version = {}
+        self.incomplete = False
 
     def request(self, method, url, *, token=None, params=None, data=None, json_body=None,
                 headers=None, timeout=30.0, retries=5, stop=None, raw=False):
@@ -73,6 +74,8 @@ class FakeDrive:
             start = int(params.get("pageToken") or 0)
             page = hits[start:start + self.page_size]
             r = {"files": page}
+            if self.incomplete:
+                r["incompleteSearch"] = True
             if start + self.page_size < len(hits):
                 r["nextPageToken"] = str(start + self.page_size)
             return r
@@ -91,6 +94,8 @@ class FakeDrive:
             if fid not in self.files:
                 raise CloudNotFound(fid)
             f = dict(self.files[fid])
+            if "trashed" not in params.get("fields", "trashed").split(","):
+                f.pop("trashed", None)  # như API thật: chỉ trả trường được yêu cầu
             v = self.thumb_version.get(fid, 0) + 1
             self.thumb_version[fid] = v
             if f.get("thumbnailLink"):
@@ -159,6 +164,22 @@ def test_list_images_batch_error(fake):
     r = prov().list_images("ROOTID")
     assert not r.complete and r.errors
     assert "img1" in {f.item_ref for f in r.files}
+
+
+def test_list_images_incomplete_search(fake):
+    fake.incomplete = True
+    r = prov().list_images("ROOTID")
+    assert not r.complete and any("incompleteSearch" in e for e in r.errors)
+    q = next(c[2] for c in fake.calls if c[1] == API + "/files")
+    assert "incompleteSearch" in q["fields"]
+
+
+def test_shortcut_to_trashed_target_skipped(fake):
+    fake.files["tgt"]["trashed"] = True
+    r = prov().list_images("ROOTID")
+    assert r.complete and "tgt" not in {f.item_ref for f in r.files}
+    c = next(c for c in fake.calls if c[1].endswith("/files/tgt"))
+    assert "trashed" in c[2]["fields"].split(",")
 
 
 @pytest.mark.parametrize("exc", [CloudAuthError, CloudOffline])

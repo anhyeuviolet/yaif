@@ -72,6 +72,25 @@ def same_root(a: str, b: str) -> bool:
     return a == b
 
 
+def nested_cloud_root(new: str, existing: List[str]) -> Optional[Tuple[str, bool]]:
+    """Root đám mây đã thêm (cùng tài khoản) lồng với ``new`` theo nhãn đường dẫn
+    (``A › B`` nằm trong ``A``): ``(root đó, new_nằm_trong_nó)``; không có -> None."""
+    acct = cloud_account_of(new)
+    segs = cloud.root_label(new).split(" › ")
+    if acct is None or not segs[0]:
+        return None
+    for old in existing:
+        if cloud_account_of(old) != acct or same_root(old, new):
+            continue
+        o = cloud.root_label(old).split(" › ")
+        if not o[0] or len(o) == len(segs):
+            continue
+        n = min(len(o), len(segs))
+        if o[:n] == segs[:n]:
+            return old, len(o) < len(segs)
+    return None
+
+
 def _provider_class(scheme: str):
     """Lớp Provider của dịch vụ (import muộn — module có thể chưa có)."""
     if scheme == "gdrive":
@@ -859,6 +878,11 @@ class CloudDialog(tk.Toplevel):
             ref, segs = self._nodes[iid]
             label = " › ".join(segs)
             uri = cloud.root_uri(self.scheme, acct.lower(), ref, label=label)
+            nested = nested_cloud_root(uri, self.app._root_values)
+            if nested:
+                rel = "nằm trong" if nested[1] else "chứa"
+                self.app.log(f"⚠ Thư mục {root_display(uri)} {rel} thư mục đã thêm "
+                             f"{root_display(nested[0])} — ảnh chỉ được index một lần.")
             self.app._add_root(uri)
             self.app.log(f"✔ Đã thêm {root_display(uri)}")
         self.var_msg.set(f"✔ Đã thêm {len(sel)} thư mục. Bấm “Cập nhật index” ở cửa sổ chính để index.")

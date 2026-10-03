@@ -51,7 +51,7 @@ SEP = "~"
 PAGE_SIZE = 200
 LIST_WORKERS = 4
 CHILD_SELECT = ("id,name,size,file,image,folder,remoteItem,lastModifiedDateTime,webUrl,"
-                "parentReference,deleted")
+                "parentReference,deleted,fileSystemInfo")
 SUBFOLDER_SELECT = "id,name,folder,remoteItem,parentReference"
 BUSINESS_SUFFIX = " (công ty/trường học)"
 STOPPED = "Đã dừng"
@@ -123,6 +123,25 @@ def _sort_key(name: str):
     n = unicodedata.normalize("NFD", (name or "").replace("đ", "d").replace("Đ", "D"))
     base = "".join(c for c in n if not unicodedata.combining(c)).casefold()
     return base, name
+
+
+def _mtime(src: dict, it: dict) -> int:
+    """Ưu tiên fileSystemInfo.lastModifiedDateTime (client đồng bộ OneDrive đặt làm mtime
+    của file trên máy -> nhận ra bản đồng bộ trùng); thiếu thì dùng lastModifiedDateTime."""
+    for d in (src, it):
+        t = parse_time((d.get("fileSystemInfo") or {}).get("lastModifiedDateTime") or "")
+        if t:
+            return t
+    return parse_time(src.get("lastModifiedDateTime") or it.get("lastModifiedDateTime") or "")
+
+
+def normalize_account(account: str) -> str:
+    """Chuỗi tài khoản dùng trong URI / INI: chữ thường, mã hoá phần trăm các ký tự
+    '#', '/', '|'... (UPN khách dạng ``x_gmail.com#EXT#@tenant``)."""
+    a = (account or "").strip().lower()
+    if any(c in a for c in "#/|"):
+        a = quote(a, safe="@._-+").lower()  # mọi nơi khác so khớp account chữ thường
+    return a
 
 
 def _status(e: Exception) -> int:
@@ -245,8 +264,7 @@ class OneDriveProvider(Provider):
         return CloudFile(
             item_ref=ref,
             name=name or src["id"],
-            mtime=parse_time(src.get("lastModifiedDateTime") or it.get("lastModifiedDateTime")
-                             or ""),
+            mtime=_mtime(src, it),
             size=size,
             mime=f.get("mimeType", ""),
             web_url=web,
@@ -393,7 +411,7 @@ class OneDriveProvider(Provider):
         access = tok.get("access_token", "")
         me = _http.request("GET", GRAPH + "/me", token=lambda force_refresh=False: access,
                            params={"$select": "displayName,mail,userPrincipalName"}) or {}
-        account = (me.get("mail") or me.get("userPrincipalName") or "").strip().lower()
+        account = normalize_account(me.get("mail") or me.get("userPrincipalName") or "")
         if not account:
             raise CloudAuthError("Không đọc được email tài khoản Microsoft")
         _tokens.save(SCHEME, account, {

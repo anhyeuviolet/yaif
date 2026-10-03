@@ -52,10 +52,12 @@ IMAGE_MIMES = {"image/jpeg", "image/pjpeg", "image/png", "image/bmp", "image/x-m
                "image/webp", "image/tiff", "image/gif"}
 BATCH_PARENTS = 40
 PAGE_SIZE = 1000
-LIST_FIELDS = ("nextPageToken,files(id,name,mimeType,md5Checksum,size,modifiedTime,parents,"
+LIST_FIELDS = ("nextPageToken,incompleteSearch,"
+               "files(id,name,mimeType,md5Checksum,size,modifiedTime,parents,"
                "thumbnailLink,hasThumbnail,webViewLink,imageMediaMetadata(width,height),"
                "shortcutDetails(targetId,targetMimeType))")
-FILE_FIELDS = LIST_FIELDS[len("nextPageToken,files("):-1]
+FILE_FIELDS = LIST_FIELDS[len("nextPageToken,incompleteSearch,files("):-1]
+TARGET_FIELDS = FILE_FIELDS + ",trashed"  # đích của lối tắt: bỏ qua nếu đã vào thùng rác
 _THUMB_SUFFIX = re.compile(r"=s\d+(-[a-z0-9-]+)?$")
 _ALL_DRIVES = {"supportsAllDrives": "true", "includeItemsFromAllDrives": "true",
                "corpora": "allDrives"}
@@ -270,6 +272,10 @@ class GoogleDriveProvider(Provider):
                     complete = False
                     errors.append(f"Lỗi đọc thư mục {', '.join(batch)}: {e}")
                     break
+                if r.get("incompleteSearch"):
+                    # Drive không tìm hết mọi kho (corpora=allDrives) -> không được prune.
+                    complete = False
+                    errors.append("Google Drive trả kết quả chưa đầy đủ (incompleteSearch)")
                 for f in r.get("files") or []:
                     mime = f.get("mimeType", "")
                     if mime == FOLDER_MIME:
@@ -287,7 +293,7 @@ class GoogleDriveProvider(Provider):
                             if not is_supported_image(f.get("name", ""), tmime):
                                 continue
                             try:
-                                tf = self._get_file(tid, FILE_FIELDS) or {}
+                                tf = self._get_file(tid, TARGET_FIELDS) or {}
                             except (CloudAuthError, CloudOffline):
                                 raise
                             except CloudNotFound:

@@ -159,6 +159,36 @@ class SearchEngine:
         self._drive_state[drive] = (ok, now)
         return ok
 
+    def mark_auth_error(self, drive: str) -> None:
+        """Tải ảnh trên mây báo cần đăng nhập lại -> coi tài khoản là không truy cập được
+        (lần tìm sau báo cần đăng nhập thay vì hiện ô xám)."""
+        self._drive_state[drive] = (False, time.time())
+
+    def load_previews(self, hits: Sequence["Hit"], mode: str) -> Tuple[list, str]:
+        """Ảnh xem trước của các kết quả (song song) + cảnh báo cần đăng nhập lại (nếu có)."""
+        from .imaging import load_preview
+
+        auth: set = set()
+
+        def preview(h):
+            try:
+                return load_preview(h.path, h.box if mode == OBJECT_MODE else None,
+                                    ref=h.ref, mtime=h.mtime)
+            except Exception as e:
+                if h.cloud:  # mất mạng / hết đăng nhập: vẫn hiện kết quả (ô xám) để mở trên web
+                    if isinstance(e, CloudAuthError):
+                        auth.add(h.drive)
+                        self.mark_auth_error(h.drive)
+                    from PIL import Image
+                    return Image.new("RGB", (256, 256), (200, 200, 200))
+                return None
+
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            previews = list(pool.map(preview, hits))
+        note = "".join(f"\n\n⚠️ Cần đăng nhập lại {drive_label(d)} trong launcher (tab Thư viện ảnh)"
+                       for d in sorted(auth))
+        return previews, note
+
     # ---------------- index loading ----------------
     def _files_stamp(self):
         st = []
@@ -414,7 +444,7 @@ footer {display: none !important}
 def build_ui(engine: SearchEngine, default_topk: int = 24):
     import gradio as gr
 
-    from .imaging import MAX_SIDE_FOR_EMB, load_image, load_preview
+    from .imaging import MAX_SIDE_FOR_EMB, load_image
 
     modes = engine.modes() or [GLOBAL_MODE]
     drives = engine.drives
@@ -453,18 +483,8 @@ def build_ui(engine: SearchEngine, default_topk: int = 24):
                 hits, msg = engine.search(image, text, m, ds, int(k), bool(dd), int(thr))
             except Exception as e:
                 return [], [], "", f"❌ Lỗi: {e}"
-            def preview(h):
-                try:
-                    return load_preview(h.path, h.box if m == OBJECT_MODE else None,
-                                        ref=h.ref, mtime=h.mtime)
-                except Exception:
-                    if h.cloud:  # mất mạng: vẫn hiện kết quả (ô xám) để mở trên web
-                        from PIL import Image
-                        return Image.new("RGB", (256, 256), (200, 200, 200))
-                    return None
-
-            with ThreadPoolExecutor(max_workers=8) as pool:
-                previews = list(pool.map(preview, hits))
+            previews, note = engine.load_previews(hits, m)
+            msg += note
             items, shown = [], []
             for h, im in zip(hits, previews):
                 if im is None:
@@ -496,6 +516,10 @@ def build_ui(engine: SearchEngine, default_topk: int = 24):
                 from .cloud import cache
                 try:
                     return cache.get_preview(path, MAX_SIDE_FOR_EMB), ""
+                except CloudAuthError as e:
+                    engine.mark_auth_error(canonical_drive(path))
+                    return gr.update(), f"⚠️ Cần đăng nhập lại {drive_label(canonical_drive(path))} " \
+                                        f"trong launcher (tab Thư viện ảnh): {e}"
                 except Exception as e:
                     return gr.update(), f"❌ Không tải được ảnh từ đám mây: {e}"
             if not path or not os.path.exists(long_path(path)):

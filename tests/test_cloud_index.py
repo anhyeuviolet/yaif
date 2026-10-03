@@ -326,3 +326,64 @@ def test_doctor_keeps_cloud_records(tmp_path, library, prov, monkeypatch):
     assert len(_cloud(_recs(out, "objects", "objects.jsonl"))) == 3
     assert all(r["drive"] == DRIVE for r in _cloud(_recs(out)))
     assert doctor.check(out)
+
+
+# ---------------------------------------------------------------------------
+# Root lồng nhau
+# ---------------------------------------------------------------------------
+class NestedProvider(FakeProvider):
+    """PARENT chứa CHILD; ảnh FID1 nằm trong CHILD, FID2 chỉ ở PARENT."""
+
+    def list_images(self, folder_ref, stop=None):
+        refs = {"PARENT": ["FID1", "FID2"], "CHILD": ["FID1"]}[folder_ref]
+        return ListResult([CloudFile(r, self.files[r][0], self.files[r][1], len(self.files[r][2]))
+                           for r in refs], True)
+
+
+def test_nested_cloud_roots_index_once(tmp_path):
+    p = NestedProvider(ACCT)
+    p.files = {"FID1": ["a.png", 1, _img_bytes(tmp_path, "a.png", (1, 2, 3))],
+               "FID2": ["b.png", 2, _img_bytes(tmp_path, "b.png", (200, 2, 3))]}
+    registry.register_factory("gdrive", lambda acct: p)
+    thumb_cache.reset_state()
+    try:
+        parent = f"gdrive://{ACCT}/PARENT#My Drive › Ảnh"
+        child = f"gdrive://{ACCT}/CHILD#My Drive › Ảnh › 2024"
+        want = sorted([f"gdrive://{ACCT}/PARENT/FID1/a.png", f"gdrive://{ACCT}/PARENT/FID2/b.png"])
+        out = tmp_path / "index"
+        st = _run([parent, child], out, mode="global")
+        assert st["global_added"] == 2
+        assert sorted(r["path"] for r in _cloud(_recs(out))) == want
+        # Chạy lại: ổn định, không gỡ / thêm gì.
+        st = _run([parent, child], out, mode="global")
+        assert st["global_added"] == 0
+        assert sorted(r["path"] for r in _cloud(_recs(out))) == want
+
+        # Index cũ (trước bản sửa) có cả URI qua CHILD -> bị gỡ khi cả hai root liệt kê đủ.
+        out2 = tmp_path / "index2"
+        _run([child], out2, mode="global")
+        assert [r["path"] for r in _cloud(_recs(out2))] == [f"gdrive://{ACCT}/CHILD/FID1/a.png"]
+        st = _run([parent, child], out2, mode="global")
+        assert sorted(r["path"] for r in _cloud(_recs(out2))) == want
+    finally:
+        registry.reset_factories()
+        thumb_cache.reset_state()
+
+
+def test_preview_auth_error_marks_drive_offline(tmp_path, library, prov):
+    from imagefinder.cloud import CloudAuthError
+    lib, _ = library
+    out = tmp_path / "index"
+    _run([lib, ROOT], out, mode="global")
+    eng = SearchEngine(out, "cpu", log=lambda m: None)
+    eng.embedder = FakeEmbedder()
+    q, _ = load_image(io.BytesIO(prov.files["XyZ9"][2]), 448)
+    hits, _ = eng.search(q, "", GLOBAL_MODE, eng.drives, 20, False, 4)
+    assert any(h.cloud for h in hits)
+    prov.fetch_error = CloudAuthError("token bị thu hồi")
+    previews, note = eng.load_previews(hits, GLOBAL_MODE)
+    assert all(im is not None for im in previews)  # ô xám, không mất kết quả
+    assert "Cần đăng nhập lại Google Drive · me@example.com trong launcher" in note
+    assert eng._drive_state[DRIVE][0] is False
+    hits, msg = eng.search(q, "", GLOBAL_MODE, eng.drives, 20, False, 4)
+    assert not any(h.cloud for h in hits) and "đăng nhập lại" in msg
