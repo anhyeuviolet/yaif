@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import io
 import os
-from typing import Tuple
+from typing import Optional, Tuple
 
 from PIL import Image, ImageFile, ImageOps
+
+from .cloud import is_cloud
 
 Image.MAX_IMAGE_PIXELS = None
 ImageFile.LOAD_TRUNCATED_IMAGES = True
@@ -20,13 +23,22 @@ PREVIEW_MAX_SIDE = 512
 _SWAP_ORIENTATIONS = {5, 6, 7, 8}
 
 
+_is_cloud = is_cloud
+
+
 def norm_path(p) -> str:
-    """Chuẩn hoá đường dẫn để lưu (dấu phân cách thống nhất)."""
+    """Chuẩn hoá đường dẫn để lưu (dấu phân cách thống nhất).
+    URI đám mây (gdrive://, onedrive://) giữ nguyên — id file phân biệt hoa thường."""
+    if _is_cloud(p):
+        return str(p)
     return os.path.normpath(str(p))
 
 
 def path_key(p) -> str:
-    """Khoá so sánh đường dẫn (không phân biệt hoa thường trên Windows)."""
+    """Khoá so sánh đường dẫn (không phân biệt hoa thường trên Windows).
+    URI đám mây giữ nguyên (không normcase)."""
+    if _is_cloud(p):
+        return str(p)
     return os.path.normcase(os.path.normpath(str(p)))
 
 
@@ -34,7 +46,7 @@ def long_path(p) -> str:
     """Windows: thêm tiền tố \\\\?\\ cho đường dẫn dài >= 260 ký tự (bật LongPathsEnabled
     cần quyền Admin, còn tiền tố này thì không)."""
     s = str(p)
-    if os.name != "nt" or len(s) < 240 or s.startswith("\\\\?\\"):
+    if os.name != "nt" or len(s) < 240 or _is_cloud(s) or s.startswith("\\\\?\\"):
         return s
     s = os.path.abspath(s)
     if s.startswith("\\\\"):
@@ -52,13 +64,19 @@ def short_path(p) -> str:
     return s
 
 
-def load_image(path, max_side: int = MAX_SIDE_FOR_EMB, exif: bool = True) -> Tuple[Image.Image, Tuple[int, int]]:
+def load_image(src, max_side: int = MAX_SIDE_FOR_EMB, exif: bool = True) -> Tuple[Image.Image, Tuple[int, int]]:
     """Mở ảnh RGB đã xoay đúng theo EXIF, thu nhỏ để cạnh dài <= max_side.
+
+    ``src``: đường dẫn, ``bytes`` hoặc đối tượng file (BytesIO) — ảnh tải từ mây.
 
     Trả về (ảnh, (rộng_gốc, cao_gốc)) — kích thước gốc sau khi xoay EXIF,
     dùng để quy đổi toạ độ box về hệ toạ độ ảnh gốc.
     """
-    with Image.open(long_path(path)) as im:
+    if isinstance(src, (bytes, bytearray, memoryview)):
+        src = io.BytesIO(bytes(src))
+    elif not hasattr(src, "read"):
+        src = long_path(src)
+    with Image.open(src) as im:
         raw_w, raw_h = w, h = im.size
         try:
             orientation = im.getexif().get(0x0112, 1)
@@ -110,16 +128,35 @@ def prepare_query(img: Image.Image, max_side: int = MAX_SIDE_FOR_EMB) -> Image.I
     return img
 
 
-def load_preview(path, box=None, max_side: int = PREVIEW_MAX_SIDE) -> Image.Image:
-    """Ảnh xem trước; nếu có box (toạ độ ảnh gốc) thì vẽ khung đỏ."""
+def draw_box(img: Image.Image, box, ref: Tuple[int, int]) -> Image.Image:
+    """Vẽ khung đỏ; ``box`` theo hệ toạ độ ảnh kích thước ``ref`` (rộng, cao)."""
+    from PIL import ImageDraw
+
+    w, h = ref
+    sx = img.size[0] / max(w, 1)
+    sy = img.size[1] / max(h, 1)
+    x1, y1, x2, y2 = box
+    d = ImageDraw.Draw(img)
+    d.rectangle([int(x1 * sx), int(y1 * sy), int(x2 * sx), int(y2 * sy)],
+                outline=(255, 64, 64), width=3)
+    return img
+
+
+def load_preview(path, box=None, max_side: int = PREVIEW_MAX_SIDE,
+                 ref: Optional[Tuple[int, int]] = None, mtime=None) -> Image.Image:
+    """Ảnh xem trước; nếu có box (toạ độ ảnh gốc) thì vẽ khung đỏ.
+
+    Ảnh trên mây: lấy qua bộ đệm thumbnail; box theo toạ độ ảnh ``ref`` (trường
+    ``ref`` của bản ghi object) — nếu thiếu thì coi như toạ độ của chính thumbnail."""
+    if _is_cloud(path):
+        from .cloud import cache
+
+        img = cache.get_preview(str(path), max_side, mtime)
+        if box:
+            r = tuple(ref) if ref and len(ref) == 2 and ref[0] else None
+            draw_box(img, box, r or img.size)
+        return img
     img, (w, h) = load_image(path, max_side)
     if box:
-        from PIL import ImageDraw
-
-        sx = img.size[0] / max(w, 1)
-        sy = img.size[1] / max(h, 1)
-        x1, y1, x2, y2 = box
-        d = ImageDraw.Draw(img)
-        d.rectangle([int(x1 * sx), int(y1 * sy), int(x2 * sx), int(y2 * sy)],
-                    outline=(255, 64, 64), width=3)
+        draw_box(img, box, (w, h))
     return img

@@ -27,7 +27,7 @@ Thư mục gốc trong ``image_roots``::
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Dict, Iterator, List, Optional, Tuple
+from typing import Dict, List, Optional, Tuple
 
 SCHEMES = ("gdrive", "onedrive")
 PROVIDER_LABELS = {"gdrive": "Google Drive", "onedrive": "OneDrive"}

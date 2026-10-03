@@ -14,6 +14,10 @@ Cải tiến so với bản cũ:
     không bị coi là đã xoá) trừ khi bật ``--download-cloud``.
   * Ổ mạng: giới hạn số luồng đọc riêng, thử lại khi mạng chập chờn; share mất
     kết nối giữa chừng -> lưu phần đã làm, phần còn lại để lần sau.
+  * Google Drive / OneDrive qua API (root ``gdrive://`` / ``onedrive://``): liệt kê
+    metadata, tải thumbnail (``--cloud-size``) thay vì ảnh gốc; mất mạng / hết hạn
+    đăng nhập -> giữ nguyên index, lần sau làm tiếp. Ảnh trên mây đã có bản đồng bộ
+    trong thư mục máy được bỏ qua (không index 2 lần).
 
 Giao tiếp với launcher qua stdout: các dòng bắt đầu bằng ``@@`` là sự kiện máy
 đọc (``@@PROGRESS done total``...). Dừng êm bằng cách gửi dòng ``STOP`` vào stdin.
@@ -22,6 +26,7 @@ Giao tiếp với launcher qua stdout: các dòng bắt đầu bằng ``@@`` là
 from __future__ import annotations
 
 import argparse
+import io
 import json
 import os
 import sys
@@ -33,6 +38,8 @@ from pathlib import Path
 from typing import Callable, Dict, Iterable, List, Optional, Sequence, Set, Tuple
 
 from . import paths
+from .cloud import (CloudAuthError, CloudFile, CloudOffline, CloudURI, cloud_drive, drive_label,
+                    file_uri, is_cloud, root_label, strip_label)
 from .clouddrives import is_placeholder
 from .drives import canonical_drive
 from .index_store import _fsync_file
@@ -59,6 +66,7 @@ class ScanResult:
     ok_roots: List[str] = field(default_factory=list)
     failed_dirs: List[str] = field(default_factory=list)
     cloud_only: Set[str] = field(default_factory=set)  # key file "chỉ có trên mây" bị bỏ qua
+    cloud: Dict[str, CloudFile] = field(default_factory=dict)  # key URI -> file trên mây (API)
 
     def prunable(self, path: str) -> bool:
         """Có chắc chắn file này đã bị xoá không (nằm trong root quét được và
@@ -73,13 +81,89 @@ class ScanResult:
 
 def _under(key: str, root_key: str) -> bool:
     root_key = root_key.rstrip("\\/")
-    return key == root_key or key.startswith(root_key + os.sep)
+    sep = "/" if is_cloud(root_key) else os.sep
+    return key == root_key or key.startswith(root_key + sep)
+
+
+def _cloud_name(uri: str) -> str:
+    """'Google Drive (a@b.com) · Ảnh' để hiển thị trong log."""
+    lbl = root_label(uri)
+    return drive_label(cloud_drive(uri)) + (f" · {lbl}" if lbl else "")
+
+
+def scan_cloud_root(root: str, res: ScanResult, stop: threading.Event, log: Log = log) -> None:
+    """Liệt kê ảnh dưới một thư mục trên mây. Chỉ đưa root vào ``ok_roots`` (cho
+    phép prune) khi danh sách đầy đủ; mọi lỗi được ghi log, không ném ra ngoài."""
+    from .cloud import registry
+
+    base = strip_label(root)
+    name = _cloud_name(root)
+    try:
+        u = CloudURI.parse(base)
+    except ValueError as e:
+        log(f"Bỏ qua thư mục trên mây không hợp lệ: {root} ({e})")
+        return
+    keep = " — giữ nguyên ảnh đã index, sẽ thử lại lần sau."
+    try:
+        prov = registry.provider_for(base)
+        lr = prov.list_images(u.root_ref, stop)
+    except CloudAuthError as e:
+        log(f"⚠ {name}: cần đăng nhập lại trong tab Thư viện ảnh ({e}){keep}")
+        return
+    except CloudOffline as e:
+        log(f"⚠ Không kết nối được {name}: {e}{keep}")
+        return
+    except Exception as e:  # CloudNotFound, lỗi API khác...
+        log(f"⚠ Không liệt kê được {name}: {type(e).__name__}: {e}{keep}")
+        return
+    for f in lr.files:
+        try:
+            p = file_uri(u.scheme, u.account, u.root_ref, f.item_ref, f.name)
+            if p not in res.files:
+                res.files[p] = (p, int(f.mtime or 0), int(f.size or 0))
+                res.cloud[p] = f
+        except Exception:
+            continue
+    if lr.complete and not stop.is_set():
+        res.ok_roots.append(path_key(base))
+    else:
+        for err in (lr.errors or [])[:10]:
+            log(f"  {name}: {err}")
+        log(f"⚠ Danh sách ảnh trên {name} chưa đầy đủ{keep}")
+
+
+def _drop_synced_duplicates(res: ScanResult, log: Log) -> None:
+    """Bỏ ảnh trên mây trùng với file đã quét trong thư mục đồng bộ trên máy
+    (cùng tên không phân biệt hoa thường, cùng dung lượng, mtime lệch <= 2s)."""
+    if not res.cloud:
+        return
+    local: Dict[Tuple[str, int], List[int]] = {}
+    for k, (p, mt, sz) in res.files.items():
+        if k not in res.cloud:
+            local.setdefault((os.path.basename(p).casefold(), sz), []).append(mt)
+    if not local:
+        return
+    dropped = 0
+    for k, f in list(res.cloud.items()):
+        _, mt, sz = res.files[k]
+        mts = local.get(((f.name or "").casefold(), sz))
+        if mts and any(abs(mt - m) <= 2 for m in mts):
+            del res.files[k]
+            del res.cloud[k]
+            dropped += 1
+    if dropped:
+        log(f"Bỏ qua {dropped} ảnh trên mây đã có bản đồng bộ trên máy.")
 
 
 def scan_images(roots: Iterable[str], stop: threading.Event, log: Log = log,
                 download_cloud: bool = False) -> ScanResult:
     res = ScanResult()
     for root in roots:
+        if stop.is_set():
+            break
+        if is_cloud(root):
+            scan_cloud_root(str(root), res, stop, log)
+            continue
         root = norm_path(root)
         if not os.path.isdir(root):
             log(f"Bỏ qua (không truy cập được): {root}")
@@ -116,6 +200,7 @@ def scan_images(roots: Iterable[str], stop: threading.Event, log: Log = log,
     if res.cloud_only:
         log(f"Bỏ qua {len(res.cloud_only)} file chỉ có trên mây (chưa tải về máy). "
             "Bật “Cho phép tải file chỉ-trên-mây” nếu muốn index cả các file này.")
+    _drop_synced_duplicates(res, log)
     return res
 
 
@@ -238,6 +323,8 @@ class Options:
     net_workers: int = 4       # số ảnh đọc đồng thời trên mỗi share mạng
     net_retries: int = 3
     net_retry_delay: float = 2.0
+    cloud_size: int = 1024     # cạnh dài thumbnail tải từ Google Drive / OneDrive
+    cloud_workers: int = 4     # số ảnh tải đồng thời trên mỗi tài khoản đám mây
 
 
 @dataclass
@@ -251,6 +338,8 @@ class _Loaded:
     phash: str = ""
     error: str = ""
     offline: bool = False  # share mạng mất kết nối -> không tính là lỗi, index lần sau
+    extra: dict = field(default_factory=dict)  # trường thêm cho bản ghi (url/purl của ảnh trên mây)
+    cloud: bool = False
 
 
 def run_indexing(roots: Sequence[str], out: Path, opts: Options, embedder,
@@ -320,10 +409,40 @@ def run_indexing(roots: Sequence[str], out: Path, opts: Options, embedder,
     max_side = MAX_SIDE_FOR_EMB if todo_o else 448
     prep = embedder.preprocess
     net = _NetGuard(opts, log)
+    cg = _CloudGuard(opts, log)
+    cloud_side = max(64, int(opts.cloud_size or MAX_SIDE_FOR_EMB))
+
+    def load_cloud(key: str, cf: CloudFile, item: _Loaded) -> _Loaded:
+        item.cloud = True
+        if cf.web_url:
+            item.extra["url"] = cf.web_url
+        if cf.parent_url:
+            item.extra["purl"] = cf.parent_url
+        acct = cloud_drive(item.path)
+        if cg.is_offline(acct):
+            item.offline = True
+            return item
+        try:
+            data = cg.fetch(item.path, cf.item_ref, cloud_side)
+            img, _ = load_image(io.BytesIO(data), cloud_side)
+            # Không biết kích thước gốc thật -> box lưu theo toạ độ của chính ảnh này
+            # (trường "ref" của bản ghi object ghi lại kích thước đó).
+            item.img, item.orig = img, img.size
+            if key in todo_g:
+                item.tensor = prep(img)
+                item.phash = str(imagehash.phash(img))
+        except _ShareOffline:
+            item.offline = True
+        except Exception as e:  # CloudNotFound, ảnh hỏng...
+            item.error = f"{type(e).__name__}: {e}"
+        return item
 
     def load(key: str) -> _Loaded:
         p, mt, sz = scan.files[key]
         item = _Loaded(p, mt, sz)
+        cf = scan.cloud.get(key)
+        if cf is not None:
+            return load_cloud(key, cf, item)
         share = net.share_of(p)
         if share and net.is_offline(share):
             item.offline = True
@@ -395,7 +514,7 @@ def run_indexing(roots: Sequence[str], out: Path, opts: Options, embedder,
             if g_items and gstore is not None:
                 vecs = embedder.embed_tensors([it.tensor for it in g_items])
                 gstore.add(vecs, [{"path": it.path, "drive": canonical_drive(it.path),
-                                   "phash": it.phash, "mtime": it.mtime, "size": it.size}
+                                   "phash": it.phash, "mtime": it.mtime, "size": it.size, **it.extra}
                                   for it in g_items])
 
             # ---- objects ----
@@ -440,7 +559,8 @@ def run_indexing(roots: Sequence[str], out: Path, opts: Options, embedder,
     log(f"Xong: +{stats['global_added']} ảnh (global), +{stats['objects_added']} vật thể, "
         f"{stats['errors']} lỗi, {time.time() - t_start:.0f}s")
     if stats["offline"]:
-        log(f"{stats['offline']} ảnh trên ổ mạng mất kết nối ({', '.join(sorted(net.offline))}) "
+        where = sorted(net.offline) + [drive_label(d) for d in sorted(cg.offline)]
+        log(f"{stats['offline']} ảnh trên ổ mạng / đám mây mất kết nối ({', '.join(where)}) "
             "chưa được index — sẽ được xử lý ở lần cập nhật sau.")
     return stats
 
@@ -517,6 +637,56 @@ class _NetGuard:
         raise AssertionError("unreachable")
 
 
+class _CloudGuard:
+    """Tải ảnh từ Google Drive / OneDrive: giới hạn số luồng / tài khoản; mất mạng
+    hoặc hết hạn đăng nhập -> đánh dấu tài khoản offline, bỏ qua nhanh phần còn lại."""
+
+    def __init__(self, opts: Options, log: Log):
+        self.opts = opts
+        self.log = log
+        self.offline: Set[str] = set()   # 'gdrive://acct'
+        self._sems: Dict[str, threading.Semaphore] = {}
+        self._lock = threading.Lock()
+
+    def is_offline(self, acct: str) -> bool:
+        return acct in self.offline
+
+    def _sem(self, acct: str) -> threading.Semaphore:
+        with self._lock:
+            s = self._sems.get(acct)
+            if s is None:
+                s = self._sems[acct] = threading.Semaphore(max(1, int(self.opts.cloud_workers or 1)))
+            return s
+
+    def _mark_offline(self, acct: str, e: Exception) -> None:
+        with self._lock:
+            if acct in self.offline:
+                return
+            self.offline.add(acct)
+        name = drive_label(acct)
+        if isinstance(e, CloudAuthError):
+            self.log(f"⚠ {name}: cần đăng nhập lại trong tab Thư viện ảnh — lưu phần đã làm, "
+                     "bỏ qua ảnh còn lại trên tài khoản này (sẽ index ở lần sau).")
+        else:
+            self.log(f"⚠ Mất kết nối tới {name} ({e}) — lưu phần đã làm, bỏ qua ảnh còn lại "
+                     "trên tài khoản này (sẽ index ở lần sau).")
+
+    def fetch(self, uri: str, item_ref: str, max_side: int) -> bytes:
+        from .cloud import registry
+
+        acct = cloud_drive(uri)
+        if acct in self.offline:
+            raise _ShareOffline(acct)
+        try:
+            with self._sem(acct):
+                if acct in self.offline:
+                    raise _ShareOffline(acct)
+                return registry.provider_for(uri).fetch_image(item_ref, max_side)
+        except (CloudOffline, CloudAuthError) as e:
+            self._mark_offline(acct, e)
+            raise _ShareOffline(acct) from e
+
+
 def _add_crops(it: _Loaded, boxes, min_ratio: float, prep, out_t: list, out_r: list) -> int:
     img = it.img
     n = 0
@@ -533,13 +703,18 @@ def _add_crops(it: _Loaded, boxes, min_ratio: float, prep, out_t: list, out_r: l
             continue
         crop = img.crop((x1, y1, x2, y2))
         out_t.append(prep(crop))
-        out_r.append({
+        rec = {
             "path": it.path,
             # Box lưu theo toạ độ ảnh gốc (đã xoay EXIF) để hiển thị đúng.
             "box": [int(x1 * sx), int(y1 * sy), int(x2 * sx), int(y2 * sy)],
             "label": label, "conf": round(conf, 3),
             "drive": canonical_drive(it.path), "mtime": it.mtime, "size": it.size,
-        })
+        }
+        if it.cloud:
+            # Ảnh trên mây: box theo toạ độ thumbnail kích thước "ref".
+            rec["ref"] = [int(ow), int(oh)]
+        rec.update(it.extra)
+        out_r.append(rec)
         n += 1
     return n
 
@@ -588,6 +763,10 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--download-cloud", action="store_true",
                     help="Index cả file chỉ có trên mây (OneDrive...) — client sẽ tải chúng về máy")
     ap.add_argument("--net-workers", type=int, default=4, help="Số ảnh đọc đồng thời trên mỗi ổ mạng")
+    ap.add_argument("--cloud-size", type=int, default=1024,
+                    help="Cạnh dài (px) ảnh thu nhỏ tải từ Google Drive / OneDrive để index")
+    ap.add_argument("--cloud-workers", type=int, default=4,
+                    help="Số ảnh tải đồng thời trên mỗi tài khoản đám mây")
     ap.add_argument("--clip-model", default="ViT-B-32")
     ap.add_argument("--clip-pretrained", default="laion2b_s34b_b79k")
     return ap
@@ -606,7 +785,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     opts = Options(mode=a.mode, batch_size=a.batch_size, workers=a.workers, prune=not a.no_prune,
                    det_conf=a.det_conf, det_iou=a.det_iou, det_imgsz=a.det_imgsz,
                    min_box_ratio=a.min_box_ratio, model=a.clip_model, pretrained=a.clip_pretrained,
-                   download_cloud=a.download_cloud, net_workers=max(1, a.net_workers))
+                   download_cloud=a.download_cloud, net_workers=max(1, a.net_workers),
+                   cloud_size=max(64, a.cloud_size), cloud_workers=max(1, a.cloud_workers))
     try:
         def make_embedder():
             emit("PHASE", "load_model")

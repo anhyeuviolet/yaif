@@ -21,12 +21,12 @@ import threading
 import time
 import webbrowser
 from pathlib import Path
-from typing import Callable, List, Optional
+from typing import Callable, Dict, List, Optional, Tuple
 
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 
-from . import APP_DISPLAY_NAME, __version__, autostart, netdrive, paths
+from . import APP_DISPLAY_NAME, __version__, autostart, cloud, netdrive, paths
 from .config import Config
 from .winutil import SingleInstance, find_free_port, spawn, terminate_tree
 
@@ -35,6 +35,88 @@ MODE_LABELS = {
     "global": "Chỉ toàn ảnh (nhanh)",
     "object": "Chỉ vật thể (YOLO)",
 }
+
+
+def root_display(value: str) -> str:
+    """Chuỗi hiển thị trong danh sách thư mục ảnh.
+
+    Thư mục thường giữ nguyên; root đám mây ``gdrive://a@b.com/<id>#My Drive › Ảnh``
+    -> ``☁ Google Drive · a@b.com › My Drive › Ảnh``. Giá trị lưu vẫn là URI gốc.
+    """
+    s = str(value or "")
+    if not cloud.is_cloud(s):
+        return s
+    try:
+        u = cloud.CloudURI.parse(s)
+    except ValueError:
+        return s
+    label = cloud.root_label(s) or u.root_ref or "?"
+    return f"☁ {cloud.PROVIDER_LABELS.get(u.scheme, u.scheme)} · {u.account} › {label}"
+
+
+def cloud_account_of(value: str) -> Optional[Tuple[str, str]]:
+    """(scheme, account) của một root đám mây; None nếu là thư mục thường."""
+    if not cloud.is_cloud(value):
+        return None
+    try:
+        u = cloud.CloudURI.parse(value)
+    except ValueError:
+        return None
+    return u.scheme, u.account.lower()
+
+
+def same_root(a: str, b: str) -> bool:
+    """So khớp root (bỏ phần ``#tên hiển thị`` của root đám mây)."""
+    if cloud.is_cloud(a) or cloud.is_cloud(b):
+        return cloud.strip_label(a) == cloud.strip_label(b)
+    return a == b
+
+
+def _provider_class(scheme: str):
+    """Lớp Provider của dịch vụ (import muộn — module có thể chưa có)."""
+    if scheme == "gdrive":
+        from .cloud.gdrive import GoogleDriveProvider
+        return GoogleDriveProvider
+    if scheme == "onedrive":
+        from .cloud.onedrive import OneDriveProvider
+        return OneDriveProvider
+    raise ValueError(scheme)
+
+
+GOOGLE_CONSOLE_URL = "https://console.cloud.google.com/apis/credentials"
+ENTRA_CONSOLE_URL = "https://entra.microsoft.com/#view/Microsoft_AAD_RegisteredApps/ApplicationsListBlade"
+
+GOOGLE_SETUP_TEXT = (
+    "Để đọc ảnh trực tiếp từ Google Drive (không cần cài Google Drive cho máy tính), "
+    "bạn cần tự tạo một OAuth client miễn phí trong Google Cloud Console:\n\n"
+    "1. Mở Google Cloud Console, tạo (hoặc chọn) một project.\n"
+    "2. APIs & Services › Library: bật “Google Drive API”.\n"
+    "3. OAuth consent screen: User type “External”, thêm scope "
+    "…/auth/drive.readonly, thêm email của bạn vào “Test users”.\n"
+    "4. Credentials › Create credentials › OAuth client ID › Application type "
+    "“Desktop app” › Create › Download JSON (file client_secret_….json).\n"
+    "5. Bấm “Chọn file client_secret….json…” bên dưới.\n\n"
+    "Lưu ý:\n"
+    "• Ở chế độ “Testing”, Google cho token hết hạn sau 7 ngày (phải đăng nhập lại). "
+    "Nên chuyển Publishing status sang “In production” (không cần xác minh khi chỉ "
+    "mình bạn dùng).\n"
+    "• Ứng dụng chưa xác minh sẽ hiện cảnh báo “Google hasn't verified this app” — "
+    "bấm Advanced › Go to … (unsafe) để tiếp tục. Ứng dụng chỉ xin quyền ĐỌC Drive."
+)
+
+MICROSOFT_SETUP_TEXT = (
+    "Để đọc ảnh trực tiếp từ OneDrive (không cần cài OneDrive / không cần đồng bộ), "
+    "bạn cần đăng ký một ứng dụng (miễn phí) trong Microsoft Entra admin center:\n\n"
+    "1. App registrations › New registration. Supported account types: “Accounts in any "
+    "organizational directory and personal Microsoft accounts”.\n"
+    "2. Redirect URI: platform “Mobile and desktop applications”, nhập http://localhost\n"
+    "3. Authentication › Allow public client flows = Yes › Save.\n"
+    "4. API permissions › Add › Microsoft Graph › Delegated: Files.Read, User.Read, "
+    "offline_access.\n"
+    "5. Chép “Application (client) ID” ở trang Overview vào ô bên dưới.\n\n"
+    "Tenant: để “common” (cả tài khoản cá nhân và công ty/trường học); hoặc nhập "
+    "“consumers” / “organizations” / ID tenant của công ty."
+)
 
 
 def _fmt_eta(sec: int) -> str:
@@ -339,6 +421,449 @@ class ImportDialog(tk.Toplevel):
         self.btn_ok.configure(state="normal")
 
 
+class CloudDialog(tk.Toplevel):
+    """Kết nối Google Drive / OneDrive qua API: cấu hình OAuth client, đăng nhập,
+    duyệt và chọn thư mục ảnh trên mây."""
+
+    PLACEHOLDER = "…"
+
+    def __init__(self, app: "App", scheme: str, provider_cls):
+        super().__init__(app)
+        self.app = app
+        self.scheme = scheme
+        self.cls = provider_cls
+        self.label = cloud.PROVIDER_LABELS.get(scheme, scheme)
+        self.title(f"Kết nối {self.label}")
+        self.transient(app)
+        self.minsize(620, 480)
+        self.geometry("720x560")
+        self.var_msg = tk.StringVar()
+        self.var_account = tk.StringVar()
+        self._login_cancel: Optional[threading.Event] = None
+        self._gen = 0                       # tăng khi đổi tài khoản -> bỏ kết quả cũ
+        self._prov = None
+        self._nodes: Dict[str, Tuple[str, Tuple[str, ...]]] = {}  # iid -> (ref, các đoạn đường dẫn)
+        self._loading: set = set()
+        self._loaded: set = set()
+        self.body = ttk.Frame(self, padding=14)
+        self.body.pack(fill="both", expand=True)
+        self.protocol("WM_DELETE_WINDOW", self._on_close)
+        self.bind("<Escape>", lambda _e: self._on_close())
+        if self._configured():
+            self._show_main()
+        else:
+            self._show_setup()
+
+    # ------------------------------------------------------------ chung
+    def _configured(self) -> bool:
+        try:
+            return bool(self.cls.configured())
+        except Exception:
+            return False
+
+    def _clear(self) -> None:
+        for w in self.body.winfo_children():
+            w.destroy()
+        for i in range(8):
+            self.body.rowconfigure(i, weight=0)
+            self.body.columnconfigure(i, weight=0)
+
+    def _alive(self) -> bool:
+        try:
+            return bool(self.winfo_exists())
+        except tk.TclError:
+            return False
+
+    def _post(self, fn: Callable[[], None]) -> None:
+        """Từ luồng nền: gọi fn trên luồng giao diện nếu cửa sổ còn mở."""
+        self.app.post(lambda: fn() if self._alive() else None)
+
+    def _on_close(self) -> None:
+        if self._login_cancel is not None:
+            self._login_cancel.set()
+        self._gen += 1
+        self.destroy()
+
+    # ------------------------------------------------------------ cấu hình client
+    def _show_setup(self) -> None:
+        self._clear()
+        f = self.body
+        f.columnconfigure(0, weight=1)
+        f.rowconfigure(1, weight=1)
+        ttk.Label(f, text=f"Cấu hình {self.label} (một lần)", font=("Segoe UI", 11, "bold")).grid(
+            row=0, column=0, sticky="w")
+        txt = tk.Text(f, height=14, wrap="word", font=("Segoe UI", 9), relief="flat",
+                      background=self.cget("background"))
+        txt.insert("1.0", GOOGLE_SETUP_TEXT if self.scheme == "gdrive" else MICROSOFT_SETUP_TEXT)
+        txt.configure(state="disabled")
+        txt.grid(row=1, column=0, sticky="nsew", pady=(6, 6))
+        bf = ttk.Frame(f)
+        bf.grid(row=3, column=0, sticky="ew", pady=(6, 0))
+        if self.scheme == "gdrive":
+            ttk.Button(bf, text="Mở Google Cloud Console",
+                       command=lambda: webbrowser.open(GOOGLE_CONSOLE_URL)).pack(side="left")
+            ttk.Button(bf, text="Chọn file client_secret….json…", command=self._pick_google_json).pack(
+                side="left", padx=6)
+        else:
+            form = ttk.Frame(f)
+            form.grid(row=2, column=0, sticky="ew")
+            form.columnconfigure(1, weight=1)
+            self.var_ms_id = tk.StringVar(value=self._cfg_get("microsoft_client_id", ""))
+            self.var_ms_tenant = tk.StringVar(value=self._cfg_get("microsoft_tenant", "") or "common")
+            ttk.Label(form, text="Application (client) ID:").grid(row=0, column=0, sticky="w")
+            ent = ttk.Entry(form, textvariable=self.var_ms_id)
+            ent.grid(row=0, column=1, sticky="ew", padx=6)
+            ttk.Label(form, text="Tenant:").grid(row=1, column=0, sticky="w", pady=4)
+            ttk.Entry(form, textvariable=self.var_ms_tenant, width=24).grid(row=1, column=1, sticky="w",
+                                                                            padx=6, pady=4)
+            ttk.Button(bf, text="Mở Microsoft Entra admin center",
+                       command=lambda: webbrowser.open(ENTRA_CONSOLE_URL)).pack(side="left")
+            ttk.Button(bf, text="Lưu", command=self._save_microsoft).pack(side="left", padx=6)
+            ent.focus_set()
+        if self._configured():
+            ttk.Button(bf, text="Quay lại", command=self._show_main).pack(side="right")
+        else:
+            ttk.Button(bf, text="Đóng", command=self._on_close).pack(side="right")
+        ttk.Label(f, textvariable=self.var_msg, foreground="#b00", wraplength=660).grid(
+            row=4, column=0, sticky="w", pady=(6, 0))
+
+    def _cfg_get(self, key: str, default: str = "") -> str:
+        getter = getattr(self.app.cfg, "get_cloud", None)
+        if getter is None:
+            return default
+        try:
+            v = getter(key)
+        except Exception:
+            return default
+        return default if v is None else str(v)
+
+    def _store_client(self, values: Dict[str, str], fallback: Callable[[], None]) -> None:
+        """Ghi client vào cấu hình. Dùng self.app.cfg (để _save_settings sau này không ghi
+        đè mất); Config cũ chưa có set_cloud -> hàm của cloud.clients rồi nạp lại file."""
+        c = self.app.cfg
+        if hasattr(c, "set_cloud"):
+            for k, v in values.items():
+                c.set_cloud(k, v)
+            if not c.save():
+                raise OSError(f"Không ghi được cấu hình vào {c.path}")
+        else:
+            fallback()
+            c.load()
+
+    def _pick_google_json(self) -> None:
+        path = filedialog.askopenfilename(
+            parent=self, title="Chọn file client_secret….json tải từ Google Cloud Console",
+            filetypes=[("JSON", "*.json"), ("Tất cả", "*.*")])
+        if not path:
+            return
+        try:
+            from .cloud import clients
+            cid, secret = clients.parse_google_client_json(path)
+            self._store_client({"google_client_id": cid, "google_client_secret": secret},
+                               lambda: clients.save_google_client(cid, secret))
+        except ValueError as e:
+            messagebox.showerror("File không hợp lệ", f"Không đọc được OAuth client từ file:\n{e}\n\n"
+                                 "Hãy tải file JSON của client loại “Desktop app”.", parent=self)
+            return
+        except Exception as e:
+            messagebox.showerror("Lỗi", str(e), parent=self)
+            return
+        self.app.log(f"✔ Đã lưu OAuth client cho {self.label}.")
+        self._show_main()
+
+    def _save_microsoft(self) -> None:
+        import re
+
+        cid = self.var_ms_id.get().strip()
+        tenant = self.var_ms_tenant.get().strip() or "common"
+        if not re.fullmatch(r"[0-9a-fA-F]{8}-([0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}", cid):
+            self.var_msg.set("Application (client) ID có dạng xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx.")
+            return
+        try:
+            from .cloud import clients
+            self._store_client({"microsoft_client_id": cid, "microsoft_tenant": tenant},
+                               lambda: clients.save_microsoft_client(cid, tenant))
+        except Exception as e:
+            messagebox.showerror("Lỗi", str(e), parent=self)
+            return
+        self.app.log(f"✔ Đã lưu cấu hình ứng dụng cho {self.label}.")
+        self._show_main()
+
+    # ------------------------------------------------------------ màn chính
+    def _show_main(self) -> None:
+        self._clear()
+        self.var_msg.set("")
+        f = self.body
+        f.columnconfigure(0, weight=1)
+        f.rowconfigure(2, weight=1)
+
+        acc = ttk.Frame(f)
+        acc.grid(row=0, column=0, sticky="ew")
+        acc.columnconfigure(1, weight=1)
+        ttk.Label(acc, text="Tài khoản:").grid(row=0, column=0, sticky="w")
+        self.cb_account = ttk.Combobox(acc, textvariable=self.var_account, state="readonly", width=36)
+        self.cb_account.grid(row=0, column=1, sticky="ew", padx=6)
+        self.cb_account.bind("<<ComboboxSelected>>", lambda _e: self._load_roots())
+        self.btn_login = ttk.Button(acc, text="Đăng nhập tài khoản khác…", command=self._on_login)
+        self.btn_login.grid(row=0, column=2, padx=(0, 6))
+        self.btn_logout = ttk.Button(acc, text="Đăng xuất", command=self._on_logout)
+        self.btn_logout.grid(row=0, column=3)
+
+        st = ttk.Frame(f)
+        st.grid(row=1, column=0, sticky="ew", pady=(8, 4))
+        st.columnconfigure(0, weight=1)
+        ttk.Label(st, textvariable=self.var_msg, wraplength=560).grid(row=0, column=0, sticky="w")
+        self.btn_cancel = ttk.Button(st, text="Huỷ", command=self._cancel_login)
+
+        tf = ttk.Frame(f)
+        tf.grid(row=2, column=0, sticky="nsew")
+        tf.columnconfigure(0, weight=1)
+        tf.rowconfigure(0, weight=1)
+        self.tree = ttk.Treeview(tf, show="tree", selectmode="extended")
+        sb = ttk.Scrollbar(tf, orient="vertical", command=self.tree.yview)
+        self.tree.configure(yscrollcommand=sb.set)
+        self.tree.grid(row=0, column=0, sticky="nsew")
+        sb.grid(row=0, column=1, sticky="ns")
+        self.tree.bind("<<TreeviewOpen>>", self._on_open_node)
+
+        bf = ttk.Frame(f)
+        bf.grid(row=3, column=0, sticky="ew", pady=(8, 0))
+        self.btn_add = ttk.Button(bf, text="Thêm thư mục đã chọn", command=self._on_add, style="Big.TButton")
+        self.btn_add.pack(side="left")
+        ttk.Button(bf, text="Đóng", command=self._on_close).pack(side="right")
+        ttk.Button(bf, text="Cấu hình ứng dụng…", command=self._show_setup).pack(side="right", padx=6)
+        ttk.Label(f, text="Thư mục con được quét tự động. Ảnh được đọc thẳng qua API (chỉ quyền đọc), "
+                          "không tải cả thư viện về máy.", style="Hint.TLabel", wraplength=660).grid(
+            row=4, column=0, sticky="w", pady=(6, 0))
+        self._refresh_accounts()
+
+    def _accounts(self) -> List[str]:
+        try:
+            return list(self.cls.accounts())
+        except Exception as e:
+            self.app.log(f"⚠ Không đọc được danh sách tài khoản {self.label}: {e}")
+            return []
+
+    def _refresh_accounts(self, select: Optional[str] = None) -> None:
+        accts = self._accounts()
+        self.cb_account.configure(values=accts)
+        cur = select or self.var_account.get()
+        if cur not in accts:
+            cur = accts[0] if accts else ""
+        self.var_account.set(cur)
+        self.btn_logout.configure(state="normal" if cur else "disabled")
+        self.btn_login.configure(text="Đăng nhập tài khoản khác…" if accts else "Đăng nhập…")
+        if cur:
+            self._load_roots()
+        else:
+            self._reset_tree()
+            self.var_msg.set(f"Chưa đăng nhập. Bấm “Đăng nhập…” để mở trình duyệt và đăng nhập {self.label}.")
+
+    # ------------------------------------------------------------ đăng nhập
+    def _set_busy_login(self, busy: bool) -> None:
+        if not self._alive():
+            return
+        state = "disabled" if busy else "normal"
+        self.btn_login.configure(state=state)
+        self.cb_account.configure(state="disabled" if busy else "readonly")
+        self.btn_logout.configure(state="disabled" if busy or not self.var_account.get() else "normal")
+        if busy:
+            self.btn_cancel.grid(row=0, column=1, sticky="e")
+        else:
+            self.btn_cancel.grid_remove()
+
+    def _on_login(self) -> None:
+        if self._login_cancel is not None:
+            return
+        cancel = threading.Event()
+        self._login_cancel = cancel
+        self._set_busy_login(True)
+        self.var_msg.set("Đang chờ đăng nhập trong trình duyệt…")
+        cls = self.cls
+
+        def work():
+            try:
+                acct = cls.login(cancel=cancel)
+            except Exception as e:  # CloudAuthError / CloudOffline / CloudError / khác
+                err = str(e) or e.__class__.__name__
+                self._post(lambda: self._login_failed(err, cancel.is_set()))
+                return
+            self._post(lambda: self._login_done(acct))
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def _cancel_login(self) -> None:
+        if self._login_cancel is not None:
+            self._login_cancel.set()
+            self.var_msg.set("Đang huỷ…")
+
+    def _login_failed(self, err: str, cancelled: bool) -> None:
+        self._login_cancel = None
+        self._set_busy_login(False)
+        if cancelled:
+            self.var_msg.set("Đã huỷ đăng nhập.")
+            return
+        self.var_msg.set("✖ Đăng nhập không thành công.")
+        messagebox.showerror(f"Đăng nhập {self.label}", err, parent=self)
+
+    def _login_done(self, acct: str) -> None:
+        self._login_cancel = None
+        self._set_busy_login(False)
+        acct = (acct or "").lower()
+        self.app.log(f"✔ Đã đăng nhập {self.label}: {acct}")
+        self._refresh_accounts(select=acct)
+
+    def _on_logout(self) -> None:
+        acct = self.var_account.get()
+        if not acct:
+            return
+        if not messagebox.askyesno("Đăng xuất", f"Đăng xuất {self.label} ({acct})?\n\n"
+                                   "Token đăng nhập lưu trên máy sẽ bị xoá.", parent=self):
+            return
+        has_roots = any(cloud_account_of(r) == (self.scheme, acct.lower()) for r in self.app.root_values())
+        remove = has_roots and messagebox.askyesno(
+            "Gỡ thư mục", f"Gỡ luôn các thư mục của {acct} khỏi danh sách thư mục ảnh?\n\n"
+            "(Chọn “No” để giữ lại — đăng nhập lại sau là index tiếp được.)", parent=self)
+        self.btn_logout.configure(state="disabled")
+        self.var_msg.set("Đang đăng xuất…")
+        cls = self.cls
+
+        def work():
+            err = ""
+            try:
+                cls.logout(acct)
+            except Exception as e:
+                err = str(e) or e.__class__.__name__
+
+            def done():
+                if remove:
+                    self.app.remove_cloud_account_roots(self.scheme, acct)
+                if err:
+                    messagebox.showerror("Đăng xuất", err, parent=self)
+                else:
+                    self.app.log(f"Đã đăng xuất {self.label}: {acct}")
+                self._refresh_accounts()
+
+            self._post(done)
+
+        threading.Thread(target=work, daemon=True).start()
+
+    # ------------------------------------------------------------ cây thư mục
+    def _reset_tree(self) -> None:
+        self._gen += 1
+        self._prov = None
+        self._nodes.clear()
+        self._loading.clear()
+        self._loaded.clear()
+        self.tree.delete(*self.tree.get_children())
+
+    def _load_roots(self) -> None:
+        acct = self.var_account.get()
+        self._reset_tree()
+        if not acct:
+            return
+        gen = self._gen
+        cls = self.cls
+        self.btn_logout.configure(state="normal")
+        self.var_msg.set(f"Đang tải danh sách thư mục của {acct}…")
+
+        def work():
+            try:
+                prov = cls.for_account(acct)
+                if prov is None:
+                    raise cloud.CloudAuthError(f"Chưa đăng nhập {acct} (token không còn) — hãy đăng nhập lại.")
+                folders = prov.root_folders()
+            except Exception as e:
+                err = str(e) or e.__class__.__name__
+                self._post(lambda: self._roots_failed(gen, err))
+                return
+            self._post(lambda: self._roots_loaded(gen, prov, folders))
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def _roots_failed(self, gen: int, err: str) -> None:
+        if gen != self._gen:
+            return
+        self.var_msg.set(f"✖ Không tải được thư mục: {err}")
+        messagebox.showerror(self.label, f"Không tải được danh sách thư mục:\n{err}", parent=self)
+
+    def _roots_loaded(self, gen: int, prov, folders) -> None:
+        if gen != self._gen:
+            return
+        self._prov = prov
+        for fo in folders:
+            segs = tuple(s for s in (fo.path or fo.name or fo.ref).split("/") if s)
+            self._insert_node("", fo, segs)
+        self.var_msg.set("Mở rộng (▸) để xem thư mục con; chọn một hoặc nhiều thư mục rồi bấm "
+                         "“Thêm thư mục đã chọn”.")
+
+    def _insert_node(self, parent: str, fo, segs: Tuple[str, ...]) -> None:
+        iid = self.tree.insert(parent, "end", text="📁 " + (fo.name or fo.ref))
+        self._nodes[iid] = (fo.ref, segs)
+        self.tree.insert(iid, "end", text=self.PLACEHOLDER)
+
+    def _on_open_node(self, _e=None) -> None:
+        iid = self.tree.focus()
+        if (iid not in self._nodes or iid in self._loading or iid in self._loaded
+                or self._prov is None):
+            return
+        kids = self.tree.get_children(iid)
+        if not (len(kids) == 1 and kids[0] not in self._nodes):
+            return
+        ph = kids[0]
+        self.tree.item(ph, text="Đang tải…")
+        self._loading.add(iid)
+        ref, segs = self._nodes[iid]
+        prov, gen = self._prov, self._gen
+
+        def work():
+            try:
+                subs = prov.list_subfolders(ref)
+            except Exception as e:
+                err = str(e) or e.__class__.__name__
+                self._post(lambda: self._sub_failed(gen, iid, ph, err))
+                return
+            self._post(lambda: self._sub_loaded(gen, iid, ph, segs, subs))
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def _sub_failed(self, gen: int, iid: str, ph: str, err: str) -> None:
+        if gen != self._gen:
+            return
+        self._loading.discard(iid)
+        if self.tree.exists(ph):
+            # giữ placeholder -> đóng / mở lại để thử lại
+            self.tree.item(ph, text=f"⚠ Lỗi: {err} (thu gọn rồi mở lại để thử lại)")
+        self.var_msg.set(f"✖ Không tải được thư mục con: {err}")
+
+    def _sub_loaded(self, gen: int, iid: str, ph: str, segs: Tuple[str, ...], subs) -> None:
+        if gen != self._gen:
+            return
+        self._loading.discard(iid)
+        self._loaded.add(iid)
+        if self.tree.exists(ph):
+            self.tree.delete(ph)
+        for fo in subs:
+            self._insert_node(iid, fo, segs + (fo.name or fo.ref,))
+        if not subs:
+            self.tree.insert(iid, "end", text="(không có thư mục con)")
+
+    def _on_add(self) -> None:
+        acct = self.var_account.get()
+        sel = [i for i in self.tree.selection() if i in self._nodes]
+        if not acct or not sel:
+            messagebox.showinfo(self.label, "Hãy chọn (bấm vào) một hoặc nhiều thư mục trong danh sách.",
+                                parent=self)
+            return
+        for iid in sel:
+            ref, segs = self._nodes[iid]
+            label = " › ".join(segs)
+            uri = cloud.root_uri(self.scheme, acct.lower(), ref, label=label)
+            self.app._add_root(uri)
+            self.app.log(f"✔ Đã thêm {root_display(uri)}")
+        self.var_msg.set(f"✔ Đã thêm {len(sel)} thư mục. Bấm “Cập nhật index” ở cửa sổ chính để index.")
+
+
 class App(tk.Tk):
     def __init__(self, autostarted: bool = False):
         super().__init__()
@@ -351,6 +876,8 @@ class App(tk.Tk):
         self.web_url: Optional[str] = None
         self._open_browser_when_ready = False
         self._quitting = False
+        self._root_values: List[str] = []   # giá trị thật; Listbox chỉ hiển thị root_display()
+        self._cloud_dialogs: Dict[str, "CloudDialog"] = {}
 
         self.title(f"{APP_DISPLAY_NAME} {__version__}")
         self._set_icon()
@@ -369,6 +896,7 @@ class App(tk.Tk):
 
         self._net_ready = threading.Event()
         self._reconnect_shares()
+        self._check_cloud_logins()
         from .legacy import take_pending_marker
         pending = take_pending_marker()
         if pending:
@@ -441,13 +969,14 @@ class App(tk.Tk):
         self.var_tray = tk.BooleanVar(value=c.get_startup("minimize_to_tray"))
         self.var_prune_repair = tk.BooleanVar(value=False)
         self.var_cloud = tk.BooleanVar(value=c.download_cloud_files)
+        self.var_cloud_size = tk.IntVar(value=int(getattr(c, "cloud_index_size", 1024) or 1024))
         self.var_status = tk.StringVar(value="Sẵn sàng")
         self.var_web = tk.StringVar(value="Web tìm kiếm: đang tắt")
         self.var_progress_text = tk.StringVar(value="")
 
     def _save_settings(self) -> None:
         c = self.cfg
-        c.image_roots = list(self.roots.get(0, "end"))
+        c.image_roots = self.root_values()
         c.index_directory = self.var_index.get()
         c.scan_mode = self.var_mode.get()
         for setter, var in ((lambda v: setattr(c, "device", v), self.var_device),
@@ -463,6 +992,11 @@ class App(tk.Tk):
                 pass
         c.open_browser_on_start = self.var_open_browser.get()
         c.download_cloud_files = self.var_cloud.get()
+        if hasattr(c, "set_cloud"):
+            try:
+                c.set_cloud("index_image_size", max(256, min(2048, int(self.var_cloud_size.get()))))
+            except (tk.TclError, ValueError, KeyError):
+                pass
         c.set_startup("start_minimized", self.var_start_min.get())
         c.set_startup("start_search_server", self.var_start_web.get())
         c.set_startup("auto_index_on_start", self.var_start_index.get())
@@ -527,8 +1061,7 @@ class App(tk.Tk):
         self.roots = tk.Listbox(box, height=6, selectmode="extended", activestyle="none")
         self.roots.grid(row=0, column=0, rowspan=7, sticky="nsew")
         box.rowconfigure(6, weight=1)
-        for r in self.cfg.image_roots:
-            self.roots.insert("end", r)
+        self._set_roots(self.cfg.image_roots)
         pad = {"sticky": "ew", "padx": (8, 0), "pady": (0, 4)}
         ttk.Button(box, text="➕ Thêm thư mục…", command=self.on_add_root).grid(row=0, column=1, **pad)
         ttk.Button(box, text="🌐 Thêm ổ mạng…", command=self.on_add_network).grid(row=1, column=1, **pad)
@@ -541,7 +1074,8 @@ class App(tk.Tk):
         self.recent_btn.grid(row=4, column=1, **pad)
         self._refresh_recent_menu()
         ttk.Button(box, text="📦 Nhập từ bản cũ…", command=self.on_import_legacy).grid(row=5, column=1, **pad)
-        ttk.Label(box, text="Có thể chọn ổ mạng (\\\\server\\share) và thư mục OneDrive / Google Drive. "
+        ttk.Label(box, text="Có thể chọn ổ mạng (\\\\server\\share), thư mục OneDrive / Google Drive đã "
+                            "đồng bộ, hoặc kết nối thẳng Google Drive / OneDrive (☁). "
                             "Thư mục con được quét tự động.",
                   style="Hint.TLabel").grid(row=7, column=0, columnspan=2, sticky="w", pady=(4, 0))
 
@@ -669,8 +1203,16 @@ class App(tk.Tk):
         ttk.Label(cloud, text="Mặc định: bỏ qua file chưa tải về máy (không tốn dung lượng/băng thông, "
                               "không bị coi là đã xoá). Bật lên: client đồng bộ sẽ tải từng file về khi index.",
                   style="Hint.TLabel", wraplength=720).grid(row=1, column=0, sticky="w")
+        api = ttk.LabelFrame(f, text="Google Drive / OneDrive kết nối trực tiếp (☁)", padding=10)
+        api.grid(row=3, column=0, sticky="ew", pady=(0, 10))
+        ttk.Label(api, text="Cỡ ảnh tải từ mây khi index (px):").grid(row=0, column=0, sticky="w")
+        ttk.Spinbox(api, from_=256, to=2048, increment=128, textvariable=self.var_cloud_size,
+                    width=8).grid(row=0, column=1, sticky="w", padx=6)
+        ttk.Label(api, text="Cạnh dài của ảnh thu nhỏ tải về để index. 1024 là đủ; nhỏ hơn = nhanh, "
+                            "ít băng thông; lớn hơn giúp YOLO bắt vật thể nhỏ.",
+                  style="Hint.TLabel", wraplength=480).grid(row=0, column=2, sticky="w")
         bf = ttk.Frame(f)
-        bf.grid(row=3, column=0, sticky="w")
+        bf.grid(row=4, column=0, sticky="w")
         ttk.Button(bf, text="Lưu cài đặt", command=lambda: (self._save_settings(), self.log("Đã lưu cài đặt."))
                    ).pack(side="left")
         ttk.Button(bf, text="Mở thư mục dữ liệu", command=lambda: self._open_path(paths.data_dir())
@@ -708,21 +1250,44 @@ class App(tk.Tk):
         menu = tk.Menu(self.recent_btn, tearoff=False)
         recent = self.cfg.recent_scan_paths
         for p in recent:
-            menu.add_command(label=p, command=lambda p=p: self._add_root(p))
+            menu.add_command(label=root_display(p), command=lambda p=p: self._add_root(p))
         if not recent:
             menu.add_command(label="(trống)", state="disabled")
         self.recent_btn["menu"] = menu
 
+    # Listbox self.roots hiển thị root_display(); giá trị thật nằm ở self._root_values
+    # (cùng thứ tự) — không bao giờ đọc self.roots.get() làm đường dẫn.
+    def root_values(self) -> List[str]:
+        return list(self._root_values)
+
+    def _set_roots(self, values) -> None:
+        self._root_values = []
+        self.roots.delete(0, "end")
+        for v in values:
+            self._append_root(v)
+
+    def _append_root(self, v: str) -> bool:
+        if not v or any(same_root(v, x) for x in self._root_values):
+            return False
+        self._root_values.append(v)
+        self.roots.insert("end", root_display(v))
+        return True
+
+    def _remove_root_at(self, i: int) -> None:
+        if 0 <= i < len(self._root_values):
+            del self._root_values[i]
+            self.roots.delete(i)
+
     def _add_root(self, d: str) -> None:
-        d = os.path.normpath(d)
-        unc = netdrive.to_unc(d)
-        if unc:
-            # Ổ map (Z:) -> lưu UNC gốc: index không phụ thuộc ký tự ổ.
-            self.log(f"{d} là ổ mạng đã map → dùng đường dẫn gốc {unc}")
-            self._offer_remap(d, unc)
-            d = unc
-        if d not in self.roots.get(0, "end"):
-            self.roots.insert("end", d)
+        if not cloud.is_cloud(d):
+            d = os.path.normpath(d)
+            unc = netdrive.to_unc(d)
+            if unc:
+                # Ổ map (Z:) -> lưu UNC gốc: index không phụ thuộc ký tự ổ.
+                self.log(f"{d} là ổ mạng đã map → dùng đường dẫn gốc {unc}")
+                self._offer_remap(d, unc)
+                d = unc
+        self._append_root(d)
         self.cfg.add_recent_scan_path(d)
         self._refresh_recent_menu()
         self._save_settings()
@@ -733,8 +1298,8 @@ class App(tk.Tk):
             self._add_root(d)
 
     def on_remove_root(self) -> None:
-        for i in reversed(self.roots.curselection()):
-            self.roots.delete(i)
+        for i in sorted(self.roots.curselection(), reverse=True):
+            self._remove_root_at(int(i))
         self._save_settings()
 
     def on_pick_index(self) -> None:
@@ -832,8 +1397,75 @@ class App(tk.Tk):
         for label, p in found:
             menu.add_command(label=f"{label}: {p}", command=lambda p=p: self._pick_cloud_folder(p))
         if not found:
-            menu.add_command(label="(không tìm thấy OneDrive / Google Drive / Dropbox)", state="disabled")
+            menu.add_command(label="(không tìm thấy thư mục đồng bộ OneDrive / Google Drive / Dropbox)",
+                             state="disabled")
+        menu.add_separator()
+        menu.add_command(label="Kết nối Google Drive (không cần cài app)…",
+                         command=lambda: self.open_cloud_dialog("gdrive"))
+        menu.add_command(label="Kết nối OneDrive (không cần cài app)…",
+                         command=lambda: self.open_cloud_dialog("onedrive"))
         self.cloud_btn["menu"] = menu
+
+    def open_cloud_dialog(self, scheme: str) -> None:
+        dlg = self._cloud_dialogs.get(scheme)
+        try:
+            if dlg is not None and dlg.winfo_exists():
+                dlg.deiconify()
+                dlg.lift()
+                dlg.focus_force()
+                return
+        except tk.TclError:
+            pass
+        label = cloud.PROVIDER_LABELS.get(scheme, scheme)
+        try:
+            cls = _provider_class(scheme)
+        except Exception as e:  # module chưa có / lỗi import
+            messagebox.showerror(label, f"Chưa hỗ trợ kết nối {label} trong bản này:\n{e}")
+            return
+        self._cloud_dialogs[scheme] = CloudDialog(self, scheme, cls)
+
+    def remove_cloud_account_roots(self, scheme: str, account: str) -> None:
+        key = (scheme, (account or "").lower())
+        idx = [i for i, r in enumerate(self._root_values) if cloud_account_of(r) == key]
+        for i in reversed(idx):
+            self._remove_root_at(i)
+        if idx:
+            self.log(f"Đã gỡ {len(idx)} thư mục của {cloud.PROVIDER_LABELS.get(scheme, scheme)} · {account}.")
+            self._save_settings()
+
+    def _check_cloud_logins(self) -> None:
+        """Mỗi root đám mây phải có token đã lưu; thiếu -> cảnh báo (không chặn)."""
+        need: Dict[Tuple[str, str], str] = {}
+        for r in self.root_values():
+            key = cloud_account_of(r)
+            if key and key not in need:
+                need[key] = cloud.drive_label(f"{key[0]}://{key[1]}")
+        if not need:
+            return
+
+        def work():
+            known: Dict[str, Optional[set]] = {}
+            missing: List[str] = []
+            for (scheme, acct), label in need.items():
+                if scheme not in known:
+                    try:
+                        known[scheme] = {a.lower() for a in _provider_class(scheme).accounts()}
+                    except Exception:
+                        known[scheme] = set()
+                if acct not in known[scheme]:
+                    missing.append(label)
+            if not missing:
+                return
+
+            def report():
+                for label in missing:
+                    self._append_log(f"⚠ Chưa đăng nhập {label} — ảnh trên mây sẽ không được cập nhật")
+                self.tray.notify("Chưa đăng nhập: " + ", ".join(missing)
+                                 + ". Mở ☁ OneDrive / Google Drive để đăng nhập lại.")
+
+            self.post(report)
+
+        threading.Thread(target=work, daemon=True).start()
 
     def _pick_cloud_folder(self, base: str) -> None:
         d = filedialog.askdirectory(title="Chọn thư mục ảnh trong thư mục đồng bộ", initialdir=base,
@@ -920,9 +1552,7 @@ class App(tk.Tk):
         threading.Thread(target=work, daemon=True).start()
 
     def _reload_from_cfg(self) -> None:
-        self.roots.delete(0, "end")
-        for r in self.cfg.image_roots:
-            self.roots.insert("end", r)
+        self._set_roots(self.cfg.image_roots)
         self.var_index.set(self.cfg.index_directory)
         self.var_mode.set(self.cfg.scan_mode)
         self._init_vars_from_cfg()
@@ -966,13 +1596,14 @@ class App(tk.Tk):
         self.var_imgsz.set(c.det_imgsz)
         self.var_topk.set(c.topk)
         self.var_port.set(c.port)
+        self.var_cloud_size.set(int(getattr(c, "cloud_index_size", 1024) or 1024))
 
     # ------------------------------------------------------------------ index
     def start_index(self) -> None:
         if self.index_job and self.index_job.running:
             self.show_window()
             return
-        roots = list(self.roots.get(0, "end"))
+        roots = self.root_values()
         if not roots:
             self.show_window()
             self.nb.select(0)
@@ -997,6 +1628,8 @@ class App(tk.Tk):
         if c.download_cloud_files:
             args.append("--download-cloud")
         args += ["--net-workers", str(c.network_workers)]
+        args += ["--cloud-size", str(getattr(c, "cloud_index_size", 1024)),
+                 "--cloud-workers", str(getattr(c, "network_workers", 4))]
         try:
             proc = spawn("index", args, stdin=True)
         except OSError as e:
