@@ -6,7 +6,7 @@ Không cần client đồng bộ, không gắn ổ đĩa, chạy bằng tài kho
 ``imaging.norm_path`` / ``imaging.path_key``)::
 
     gdrive://<account>/<rootFolderId>/<fileId>/<tên file>
-    onedrive://<account>/<rootRef>/<driveId>!<itemId>/<tên file>
+    onedrive://<account>/<rootRef>/<driveId>~<itemId>/<tên file>
 
 * ``<account>``: email tài khoản (chữ thường) — cũng là "ổ" trong bộ lọc phân vùng
   (``canonical_drive`` -> ``gdrive://<account>``).
@@ -19,7 +19,7 @@ Không cần client đồng bộ, không gắn ổ đĩa, chạy bằng tài kho
 Thư mục gốc trong ``image_roots``::
 
     gdrive://<account>/<folderId>#<tên hiển thị>
-    onedrive://<account>/<driveId>!<itemId>#<tên hiển thị>
+    onedrive://<account>/<driveId>~<itemId>#<tên hiển thị>
 
 (phần ``#...`` chỉ để hiển thị, bị bỏ khi so khớp.)
 """
@@ -139,7 +139,7 @@ class CloudNotFound(CloudError):
 # ---------------------------------------------------------------------------
 @dataclass
 class CloudFile:
-    item_ref: str          # Google: fileId; OneDrive: '<driveId>!<itemId>'
+    item_ref: str          # Google: fileId; OneDrive: '<driveId>~<itemId>'
     name: str
     mtime: int             # epoch giây
     size: int
@@ -154,7 +154,7 @@ class CloudFile:
 
 @dataclass
 class CloudFolder:
-    ref: str               # Google: folderId; OneDrive: '<driveId>!<itemId>'
+    ref: str               # Google: folderId; OneDrive: '<driveId>~<itemId>'
     name: str
     path: str = ""         # đường dẫn hiển thị ('My Drive/Ảnh/2024')
 

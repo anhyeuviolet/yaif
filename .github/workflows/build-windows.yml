@@ -81,6 +81,22 @@ jobs:
         if: env.BUNDLE_MODELS == 'true'
         run: python packaging/fetch_models.py --out build-models
 
+      - name: OAuth clients for cloud sources (optional, from secrets)
+        shell: pwsh
+        env:
+          GOOGLE_CLIENT_ID: ${{ secrets.IMAGEFINDER_GOOGLE_CLIENT_ID }}
+          GOOGLE_CLIENT_SECRET: ${{ secrets.IMAGEFINDER_GOOGLE_CLIENT_SECRET }}
+          MS_CLIENT_ID: ${{ secrets.IMAGEFINDER_MS_CLIENT_ID }}
+        run: |
+          # Không có secret -> không đóng gói client, user tự nhập client của mình trong app.
+          $c = @{}
+          if ($env:GOOGLE_CLIENT_ID) { $c.google = @{ client_id = $env:GOOGLE_CLIENT_ID; client_secret = $env:GOOGLE_CLIENT_SECRET } }
+          if ($env:MS_CLIENT_ID) { $c.microsoft = @{ client_id = $env:MS_CLIENT_ID; tenant = "common" } }
+          if ($c.Count) {
+            $c | ConvertTo-Json | Set-Content -Encoding utf8NoBOM packaging\cloud_clients.json
+            "Bundled OAuth clients: $($c.Keys -join ', ')"
+          } else { "No OAuth client secrets configured" }
+
       - name: PyInstaller
         run: python -m PyInstaller packaging/ImageFinder.spec --noconfirm --clean
 
