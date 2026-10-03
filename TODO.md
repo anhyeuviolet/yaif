@@ -92,6 +92,7 @@ cũ, nhập cài đặt, chạy check → đề xuất repair/verify. Test: `tes
 - [x] Không coi file placeholder bị bỏ qua là "đã xoá" (không prune).
 - [ ] (Tuỳ chọn, sau) Index trực tiếp qua API (Microsoft Graph / Google Drive API) cho
       máy không cài client đồng bộ — cần OAuth, lưu token trong Credential Manager.
+      Google Drive: xem mục 4. OneDrive (Microsoft Graph): xem mục 5.
 
 **Đã làm:** `imagefinder/netdrive.py` (WNetAddConnection2W không gán ký tự ổ, CredWriteW —
 target là *tên server* không kèm `\\`, đúng dạng Windows tự tra khi kết nối lại —,
@@ -124,3 +125,104 @@ tải về khi index ở chế độ mặc định; tất cả chạy bằng tà
       triển trước không tải được model).
 - [x] Nâng các action GitHub lên bản chạy Node 24 (checkout@v5, setup-python@v6, cache@v5,
       upload-artifact@v6, action-gh-release@v3).
+
+---
+
+## 4. Kết nối thẳng Google Drive qua API
+
+**Mục tiêu:** index ảnh trên Google Drive mà không cần cài Google Drive for desktop, không
+cần map ổ (kiểu RaiDrive nhưng không gắn ổ đĩa). Đăng nhập Google một lần trong app, chọn
+thư mục Drive, app tự liệt kê và đọc ảnh qua API. Vẫn chạy bằng tài khoản User thường.
+
+**Hiện trạng:** mục 2b chỉ dò thư mục do client đồng bộ tạo trên máy
+(`imagefinder/clouddrives.py`). Không có client thì không index được Drive.
+
+**Cách làm:** phiên sau **research trước, chưa viết code**. Ghi kết quả research vào mục
+này rồi mới làm.
+
+### 4a. Research (làm trước)
+- [ ] OAuth cho app desktop: luồng *installed app* (loopback `127.0.0.1` + PKCE). Client ID
+      / secret nhúng trong exe có ổn không (Google coi secret của app desktop là không bí
+      mật). Thư viện: `google-auth-oauthlib` hay tự viết cho nhẹ bản đóng gói.
+- [ ] Phạm vi quyền (scope): `drive.readonly` là scope *restricted* → app công khai cần
+      Google xác minh + đánh giá bảo mật. So sánh với `drive.file` (chỉ file app mở qua
+      Picker — có dùng được để index cả thư mục không?). Chế độ *Testing* (tối đa 100
+      user, token hết hạn sau 7 ngày) có đủ dùng nội bộ không. Phương án cho user tự tạo
+      OAuth client riêng.
+- [ ] Liệt kê file: `files.list` lọc `mimeType contains 'image/'`, duyệt cây thư mục hay
+      truy vấn phẳng; Shared drives (`supportsAllDrives`, `includeItemsFromAllDrives`);
+      file được chia sẻ với tôi; shortcut.
+- [ ] Cập nhật tăng dần: `changes.getStartPageToken` / `changes.list` thay vì quét lại;
+      dùng `md5Checksum`, `modifiedTime`, `id` làm khoá nhận diện file (thay hash nội dung?).
+- [ ] Tiết kiệm băng thông: `thumbnailLink` (cỡ `=s512`?) có đủ cho CLIP 224px và YOLO
+      không, hay phải tải bản gốc. Thumbnail có hết hạn / cần token không. Đo chất lượng
+      tìm kiếm thumbnail so với ảnh gốc.
+- [ ] Giới hạn API (quota / user / 100 giây), xử lý lỗi 403 `rateLimitExceeded`, 429,
+      backoff; số luồng tải song song hợp lý.
+- [ ] Lưu token: refresh token vào Windows Credential Manager (`CredWriteW`, đã có trong
+      `imagefinder/netdrive.py`), giới hạn kích thước blob 2560 byte.
+- [ ] Hiển thị kết quả: trang Gradio cần ảnh xem trước — dùng cache thumbnail trên đĩa
+      (`%LOCALAPPDATA%\ImageFinder\cache`) hay tải theo yêu cầu; mở ảnh gốc = mở
+      `webViewLink` trong trình duyệt.
+- [ ] Kích thước exe tăng thêm bao nhiêu khi thêm thư viện Google.
+
+### 4b. Làm (sau khi research xong)
+- [ ] Kiểu nguồn ảnh mới trong index (ví dụ `gdrive://<fileId>`), không phá index hiện có.
+- [ ] Giao diện: nút **"Kết nối Google Drive…"**, đăng nhập, chọn thư mục, ngắt kết nối.
+- [ ] Indexer đọc ảnh qua API; mất mạng / token hết hạn thì không prune (giống ổ mạng rớt).
+- [ ] Test với API giả lập; kiểm thử thật với một tài khoản Google.
+
+**Tiêu chí xong:** máy không cài Google Drive for desktop → đăng nhập Google trong app →
+chọn thư mục → index → tìm được ảnh, xem trước và mở được ảnh gốc; khởi động lại máy vẫn
+không phải đăng nhập lại; cập nhật index chỉ tải ảnh mới.
+
+---
+
+## 5. Kết nối thẳng OneDrive qua API (Microsoft Graph)
+
+**Mục tiêu:** như mục 4 nhưng cho OneDrive cá nhân và OneDrive công ty / trường học
+(Microsoft 365): đăng nhập Microsoft trong app, chọn thư mục, index không cần client
+OneDrive đồng bộ. Vẫn chạy bằng tài khoản User thường.
+
+**Hiện trạng:** mục 2b chỉ dò thư mục OneDrive đồng bộ trên máy và bỏ qua file chỉ-trên-mây.
+
+**Cách làm:** **research trước, chưa viết code**, giống mục 4. Nên làm cùng phiên hoặc ngay
+sau mục 4 để dùng chung một lớp "nguồn ảnh trên mây" (kiểu nguồn trong index, cache
+thumbnail, xử lý mất mạng / token hết hạn, giao diện kết nối).
+
+### 5a. Research (làm trước)
+- [ ] Đăng ký app trên Microsoft Entra (Azure): app *public client* (không có secret),
+      authority `common` để nhận cả tài khoản cá nhân lẫn công ty. Có cần *publisher
+      verification* không; tổ chức chặn user tự cấp quyền (cần admin consent) thì báo lỗi thế
+      nào cho dễ hiểu.
+- [ ] Luồng đăng nhập: MSAL Python (`msal`) — trình duyệt hệ thống + loopback, hay *device
+      code*; có dùng được WAM (đăng nhập sẵn của Windows) không.
+- [ ] Phạm vi quyền: `Files.Read` (chỉ OneDrive của mình) hay `Files.Read.All` (cả file được
+      chia sẻ, thư viện SharePoint) + `offline_access` để có refresh token.
+- [ ] Liệt kê và cập nhật tăng dần: `/me/drive/root/delta` (hoặc delta theo thư mục), lưu
+      `deltaLink`; khoá nhận diện file: `id`, `eTag`/`cTag`, `file.hashes`
+      (`quickXorHash` / `sha1Hash` — loại nào có ở tài khoản nào).
+- [ ] Ảnh thu nhỏ: `/items/{id}/thumbnails` (small/medium/large, cỡ tuỳ chọn `c512x512`?) có
+      đủ cho CLIP và YOLO không; `@microsoft.graph.downloadUrl` (link ngắn hạn, không cần
+      token) để tải bản gốc.
+- [ ] Giới hạn gọi API: lỗi 429/503 kèm `Retry-After`, số luồng song song hợp lý.
+- [ ] Shared drives / "Được chia sẻ với tôi" / thư viện SharePoint: có trong phạm vi lần đầu
+      không.
+- [ ] Lưu token: bộ nhớ đệm token của MSAL lớn hơn giới hạn 2560 byte của Credential
+      Manager → dùng file mã hoá DPAPI (`msal-extensions`) trong `%LOCALAPPDATA%\ImageFinder`?
+- [ ] Hiển thị: mở ảnh gốc = mở `webUrl` trong trình duyệt; cache thumbnail dùng chung mục 4.
+- [ ] Kích thước exe tăng thêm khi thêm `msal` (+ `msal-extensions`).
+
+### 5b. Làm (sau khi research xong)
+- [ ] Kiểu nguồn ảnh mới trong index (ví dụ `onedrive://<driveId>/<itemId>`), không phá index
+      hiện có; dùng chung khung với mục 4.
+- [ ] Giao diện: nút **"Kết nối OneDrive…"**, đăng nhập, chọn thư mục, ngắt kết nối; nhiều tài
+      khoản (cá nhân + công ty) cùng lúc.
+- [ ] Ảnh đã index qua thư mục đồng bộ (mục 2b) và qua API trùng nhau → không index hai lần
+      (đối chiếu theo hash?).
+- [ ] Indexer đọc ảnh qua Graph; mất mạng / token hết hạn thì không prune.
+- [ ] Test với API giả lập; kiểm thử thật với một tài khoản cá nhân và một tài khoản công ty.
+
+**Tiêu chí xong:** máy không đồng bộ OneDrive → đăng nhập Microsoft trong app → chọn thư mục
+→ index → tìm được ảnh, xem trước và mở được ảnh gốc; khởi động lại máy không phải đăng nhập
+lại; cập nhật index chỉ tải ảnh mới; chạy được với cả tài khoản cá nhân và công ty.
