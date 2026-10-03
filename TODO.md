@@ -90,7 +90,7 @@ cũ, nhập cài đặt, chạy check → đề xuất repair/verify. Test: `tes
   - **Bỏ qua file chưa tải về** (mặc định — tránh kéo hàng trăm GB về máy), hoặc
   - **Cho phép tải về khi index** (cảnh báo dung lượng/băng thông).
 - [x] Không coi file placeholder bị bỏ qua là "đã xoá" (không prune).
-- [ ] (Tuỳ chọn, sau) Index trực tiếp qua API (Microsoft Graph / Google Drive API) cho
+- [x] (Tuỳ chọn, sau) Index trực tiếp qua API (Microsoft Graph / Google Drive API) cho
       máy không cài client đồng bộ — cần OAuth, lưu token trong Credential Manager.
       Google Drive: xem mục 4. OneDrive (Microsoft Graph): xem mục 5.
 
@@ -121,6 +121,15 @@ tải về khi index ở chế độ mặc định; tất cả chạy bằng tà
     có; Google Drive for desktop (ổ ảo `G:\My Drive`) được dò ra.
   - Trang installer *Dữ liệu từ bản portable cũ* (chọn thư mục, cảnh báo thư mục không hợp lệ)
     với đường dẫn có dấu tiếng Việt.
+- [ ] Kiểm thử thật nguồn ảnh qua API (mục 4, 5) — CI không có tài khoản / giao diện:
+  - Google: tạo OAuth client *Desktop app* → nạp `client_secret_*.json` → đăng nhập → chọn thư
+    mục (cả Shared drive) → index → tìm, xem trước, *Mở ảnh*; khởi động lại máy vẫn không phải
+    đăng nhập; client ở chế độ *Testing* → sau 7 ngày báo cần đăng nhập lại, không prune ảnh.
+  - OneDrive: đăng ký app Entra → nhập client ID → đăng nhập 1 tài khoản cá nhân + 1 tài khoản
+    công ty cùng lúc; tenant chặn tự đồng ý → thông báo dễ hiểu (AADSTS90094…).
+  - Đo: thời gian liệt kê ~10k ảnh, lượng tải về (thumbnail 1024 px), có gặp 429 không; chất
+    lượng tìm kiếm thumbnail so với ảnh gốc.
+  - Giao diện *Kết nối Google Drive / OneDrive…* (Tk) chưa chạy được trong môi trường phát triển.
 - [ ] Đo chất lượng tìm kiếm với model CLIP thật trên bộ ảnh thực tế (môi trường phát
       triển trước không tải được model).
 - [x] Nâng các action GitHub lên bản chạy Node 24 (checkout@v5, setup-python@v6, cache@v5,
@@ -134,43 +143,68 @@ tải về khi index ở chế độ mặc định; tất cả chạy bằng tà
 cần map ổ (kiểu RaiDrive nhưng không gắn ổ đĩa). Đăng nhập Google một lần trong app, chọn
 thư mục Drive, app tự liệt kê và đọc ảnh qua API. Vẫn chạy bằng tài khoản User thường.
 
-**Hiện trạng:** mục 2b chỉ dò thư mục do client đồng bộ tạo trên máy
-(`imagefinder/clouddrives.py`). Không có client thì không index được Drive.
+**Hiện trạng:** đã làm (xem *Đã làm*), **chưa kiểm thử với tài khoản Google thật** — xem mục 3.
 
-**Cách làm:** phiên sau **research trước, chưa viết code**. Ghi kết quả research vào mục
-này rồi mới làm.
+### 4a. Research — kết quả
+- [x] **OAuth app desktop:** luồng *installed app*: trình duyệt hệ thống + loopback
+      `http://127.0.0.1:<cổng ngẫu nhiên>` + PKCE S256, `access_type=offline`, `prompt=consent`.
+      Google coi `client_secret` của client loại *Desktop app* là không bí mật (được nhúng),
+      nhưng endpoint token **vẫn bắt buộc gửi** secret kể cả khi dùng PKCE. Access token sống
+      ~1 giờ; refresh token không xoay vòng, mất hiệu lực khi bị thu hồi / 6 tháng không dùng.
+- [x] **Thư viện:** `google-api-python-client` + `google-auth-oauthlib` thêm ~175 MB
+      (`discovery_cache` 109 MB, `cryptography` 16 MB) → **không dùng**; tự viết REST bằng
+      `urllib` (thư viện chuẩn) → exe không tăng thêm byte thư viện nào.
+- [x] **Scope:** `drive.readonly` là scope *restricted* → app phát hành công khai cần Google xác
+      minh + đánh giá bảo mật CASA hằng năm (tốn phí). `drive.metadata.readonly` cũng
+      restricted và không cho thumbnail. `drive.file` (+ Google Picker) không cấp quyền đệ quy
+      cho file trong thư mục được chọn (chưa có tài liệu chính thức nói khác) → không dùng
+      được để index cả thư mục. **Chọn:** `drive.readonly` + `openid email`, với OAuth client
+      do user tự tạo (*bring your own client*) hoặc client đóng gói khi build
+      (`packaging/cloud_clients.json` tạo từ secrets CI). Chế độ *Testing*: tối đa 100 test
+      user, **refresh token hết hạn sau 7 ngày** → hướng dẫn user chuyển *In production* (không
+      cần xác minh khi chỉ mình dùng, chỉ hiện cảnh báo "unverified app"); tài khoản Workspace
+      chọn *Internal* thì không bị cả hai hạn chế.
+- [x] **Liệt kê:** `files.list` không có truy vấn đệ quy → BFS, gộp tối đa 40 thư mục cha vào
+      một truy vấn `('a' in parents or 'b' in parents …) and trashed=false and (folder or
+      image/* or shortcut)`, `pageSize=1000`, `supportsAllDrives`/`includeItemsFromAllDrives`/
+      `corpora=allDrives` (Shared drives). Mỗi file nay chỉ có 1 thư mục cha. Shortcut
+      (`application/vnd.google-apps.shortcut`) tới thư mục được đi theo (chống vòng lặp), tới
+      ảnh thì lấy file đích. "Được chia sẻ với tôi" không có cây thư mục → không hỗ trợ trực
+      tiếp; user thêm lối tắt vào My Drive.
+- [x] **Cập nhật tăng dần:** `changes.getStartPageToken` / `changes.list` dùng được nhưng phải
+      tự dựng lại cây thư mục để biết file còn thuộc thư mục đã chọn không. Bản đầu **liệt kê
+      lại metadata** mỗi lần cập nhật (1 lượt gọi / 1000 file, chỉ metadata) và chỉ tải ảnh
+      mới / đã đổi (khoá: `fileId` trong URI + `modifiedTime` + `size`; `md5Checksum` lưu kèm).
+      `changes.list` để dành tối ưu sau (mục 6).
+- [x] **Băng thông:** dùng `thumbnailLink` (đã xoay đúng chiều), đổi hậu tố `=s220` →
+      `=s1024` (không có trong tài liệu nhưng dùng phổ biến; cỡ chỉnh được ở *Cài đặt*:
+      `[CLOUD] index_image_size`). CLIP chỉ cần 224 px, YOLO 640 px → đủ. thumbnailLink sống
+      vài giờ và **cần header `Authorization`** với file không công khai; hết hạn → lấy lại
+      metadata một lần. Không có thumbnail → tải bản gốc `files.get?alt=media`.
+      Chưa đo chất lượng tìm kiếm thumbnail so với ảnh gốc (cần model thật — mục 3).
+- [x] **Giới hạn API:** ~12.000 truy vấn / 60 s / user (dự án mới từ 05/2026 có thể theo mô
+      hình "quota unit" — chưa xác minh). Lỗi `403 userRateLimitExceeded / rateLimitExceeded`,
+      `429`, `5xx` → backoff luỹ thừa + jitter (tối đa 32 s), tôn trọng `Retry-After`; 4 luồng
+      tải / tài khoản (`--cloud-workers`).
+- [x] **Lưu token:** Credential Manager giới hạn blob 2560 byte — đủ cho Google nhưng **không
+      đủ cho Microsoft** → dùng chung một cách: file mã hoá **DPAPI** của user
+      (`%LOCALAPPDATA%\ImageFinder\cloud\<dịch vụ>\*.tok`) — không cần Admin, còn sau khi khởi
+      động lại, user khác / máy khác không giải mã được.
+- [x] **Hiển thị:** ảnh xem trước lấy qua API, cache trên đĩa
+      (`%LOCALAPPDATA%\ImageFinder\cache\thumbs`, giới hạn `[CLOUD] thumb_cache_mb`, mặc định
+      512 MB); *Mở ảnh* = mở `webViewLink` trong trình duyệt, *Mở thư mục* = trang thư mục cha.
+- [x] **Kích thước exe:** không thêm thư viện → không tăng.
 
-### 4a. Research (làm trước)
-- [ ] OAuth cho app desktop: luồng *installed app* (loopback `127.0.0.1` + PKCE). Client ID
-      / secret nhúng trong exe có ổn không (Google coi secret của app desktop là không bí
-      mật). Thư viện: `google-auth-oauthlib` hay tự viết cho nhẹ bản đóng gói.
-- [ ] Phạm vi quyền (scope): `drive.readonly` là scope *restricted* → app công khai cần
-      Google xác minh + đánh giá bảo mật. So sánh với `drive.file` (chỉ file app mở qua
-      Picker — có dùng được để index cả thư mục không?). Chế độ *Testing* (tối đa 100
-      user, token hết hạn sau 7 ngày) có đủ dùng nội bộ không. Phương án cho user tự tạo
-      OAuth client riêng.
-- [ ] Liệt kê file: `files.list` lọc `mimeType contains 'image/'`, duyệt cây thư mục hay
-      truy vấn phẳng; Shared drives (`supportsAllDrives`, `includeItemsFromAllDrives`);
-      file được chia sẻ với tôi; shortcut.
-- [ ] Cập nhật tăng dần: `changes.getStartPageToken` / `changes.list` thay vì quét lại;
-      dùng `md5Checksum`, `modifiedTime`, `id` làm khoá nhận diện file (thay hash nội dung?).
-- [ ] Tiết kiệm băng thông: `thumbnailLink` (cỡ `=s512`?) có đủ cho CLIP 224px và YOLO
-      không, hay phải tải bản gốc. Thumbnail có hết hạn / cần token không. Đo chất lượng
-      tìm kiếm thumbnail so với ảnh gốc.
-- [ ] Giới hạn API (quota / user / 100 giây), xử lý lỗi 403 `rateLimitExceeded`, 429,
-      backoff; số luồng tải song song hợp lý.
-- [ ] Lưu token: refresh token vào Windows Credential Manager (`CredWriteW`, đã có trong
-      `imagefinder/netdrive.py`), giới hạn kích thước blob 2560 byte.
-- [ ] Hiển thị kết quả: trang Gradio cần ảnh xem trước — dùng cache thumbnail trên đĩa
-      (`%LOCALAPPDATA%\ImageFinder\cache`) hay tải theo yêu cầu; mở ảnh gốc = mở
-      `webViewLink` trong trình duyệt.
-- [ ] Kích thước exe tăng thêm bao nhiêu khi thêm thư viện Google.
-
-### 4b. Làm (sau khi research xong)
-- [ ] Kiểu nguồn ảnh mới trong index (ví dụ `gdrive://<fileId>`), không phá index hiện có.
-- [ ] Giao diện: nút **"Kết nối Google Drive…"**, đăng nhập, chọn thư mục, ngắt kết nối.
-- [ ] Indexer đọc ảnh qua API; mất mạng / token hết hạn thì không prune (giống ổ mạng rớt).
-- [ ] Test với API giả lập; kiểm thử thật với một tài khoản Google.
+### 4b. Làm
+- [x] Kiểu nguồn ảnh mới: `gdrive://<email>/<rootFolderId>/<fileId>/<tên>` (root trong
+      `image_roots`: `gdrive://<email>/<folderId>#<tên hiển thị>`). Không đụng tới bản ghi cũ.
+- [x] Giao diện: *☁ OneDrive / Google Drive ▾ › Kết nối Google Drive (không cần cài app)…*:
+      nhập OAuth client (file `client_secret_*.json`), đăng nhập / đăng xuất nhiều tài khoản,
+      duyệt cây thư mục, thêm thư mục.
+- [x] Indexer đọc ảnh qua API; mất mạng / hết lượt / token hết hạn → không prune, lưu phần đã
+      làm, phần còn lại để lần sau (như ổ mạng rớt). Liệt kê thiếu (một nhánh lỗi) → không prune.
+- [x] Test với API giả lập (`tests/test_gdrive.py`, `tests/test_cloud_index.py`).
+- [ ] Kiểm thử thật với một tài khoản Google (mục 3).
 
 **Tiêu chí xong:** máy không cài Google Drive for desktop → đăng nhập Google trong app →
 chọn thư mục → index → tìm được ảnh, xem trước và mở được ảnh gốc; khởi động lại máy vẫn
@@ -184,45 +218,76 @@ không phải đăng nhập lại; cập nhật index chỉ tải ảnh mới.
 (Microsoft 365): đăng nhập Microsoft trong app, chọn thư mục, index không cần client
 OneDrive đồng bộ. Vẫn chạy bằng tài khoản User thường.
 
-**Hiện trạng:** mục 2b chỉ dò thư mục OneDrive đồng bộ trên máy và bỏ qua file chỉ-trên-mây.
+**Hiện trạng:** đã làm, dùng chung khung với mục 4; **chưa kiểm thử với tài khoản thật** — mục 3.
 
-**Cách làm:** **research trước, chưa viết code**, giống mục 4. Nên làm cùng phiên hoặc ngay
-sau mục 4 để dùng chung một lớp "nguồn ảnh trên mây" (kiểu nguồn trong index, cache
-thumbnail, xử lý mất mạng / token hết hạn, giao diện kết nối).
+### 5a. Research — kết quả
+- [x] **Đăng ký app Entra:** *public client* (không secret), "Accounts in any organizational
+      directory and personal Microsoft accounts" (authority `common`), nền tảng *Mobile and
+      desktop applications* với redirect `http://localhost` (cổng loopback được bỏ qua khi so
+      khớp), *Allow public client flows = Yes*. App đa tenant đăng ký sau 11/2020 mà **chưa
+      publisher verification** (cần tài khoản Microsoft Partner) thường bị tenant công ty chặn
+      user tự đồng ý → user công ty có thể cần admin phê duyệt. Lỗi AADSTS (65001, 65004,
+      90094/90095, 50105, 53003, 50076/50079, 700016/50194, 7000218, 70008/700082) được đổi
+      thành thông báo tiếng Việt dễ hiểu (`cloud/oauth.py: friendly_error`).
+- [x] **Luồng đăng nhập:** MSAL Python kéo theo `cryptography` (~11 MB) — không cần cho public
+      client → **tự viết** auth code + PKCE + loopback bằng thư viện chuẩn (dùng chung với
+      Google). Device code: nhiều tenant chặn bằng Conditional Access → không dùng. WAM
+      (`msal[broker]`, `pymsalruntime` native) chưa rõ hỗ trợ PyInstaller → để sau.
+- [x] **Scope:** `Files.Read User.Read offline_access openid profile`. **Không** dùng
+      `Files.Read.All`: từ 08/2025 chính sách đồng ý mặc định do Microsoft quản lý chặn user tự
+      cấp `Files.Read.All` / `Sites.Read.All` cho app bên thứ ba. Ghi đè được bằng
+      `[CLOUD] microsoft_scopes`.
+- [x] **Liệt kê / cập nhật tăng dần:** delta theo thư mục chỉ chạy trên OneDrive cá nhân (công
+      ty báo "delta can only be called on the root") → bản đầu duyệt BFS `children`
+      (`$top=200`, `@odata.nextLink`, 4 thư mục song song) và chỉ tải ảnh mới / đã đổi
+      (khoá: `driveId~itemId` + `lastModifiedDateTime` + `size`). Delta trên root + lọc theo tổ
+      tiên để dành tối ưu sau (mục 6). Hash: chỉ `quickXorHash` chắc chắn có ở cả hai loại tài
+      khoản; `sha1Hash` "nếu có" — lưu `sha1Hash` hoặc `quickXorHash`.
+- [x] **Ảnh thu nhỏ:** `/drives/{d}/items/{i}/thumbnails/0/c1024x1024/content` → 302 tới URL
+      đã ký sẵn (không gửi kèm token sang host khác). `$expand=thumbnails` không chạy trên
+      OneDrive công ty. Không có thumbnail → `/content` (bản gốc, 302 tới `downloadUrl` sống
+      ~1 giờ — không lưu lại).
+- [x] **Giới hạn gọi API:** 429/503 + `Retry-After` (bắt buộc tôn trọng, không thì bị chặn);
+      `$batch` tối đa 20 yêu cầu (chưa dùng).
+- [x] **Shared / SharePoint:** `/me/drive/sharedWithMe` đã deprecated, ngừng trả dữ liệu sau
+      11/2026; thư viện SharePoint cần `Files.Read.All`/`Sites.Read.All` (vướng admin consent)
+      → **ngoài phạm vi lần đầu**. Thư mục chia sẻ đã "Thêm lối tắt vào My files" (remoteItem)
+      vẫn được duyệt nếu quyền cho phép.
+- [x] **Lưu token:** cache token MSAL thường 4–10 KB, refresh token Microsoft 1–2 KB+ và
+      **xoay vòng mỗi lần làm mới** → file DPAPI (như mục 4), luôn lưu refresh token mới nhất.
+- [x] **Hiển thị:** *Mở ảnh* = `webUrl`; cache thumbnail dùng chung mục 4.
+- [x] **Kích thước exe:** không thêm thư viện.
 
-### 5a. Research (làm trước)
-- [ ] Đăng ký app trên Microsoft Entra (Azure): app *public client* (không có secret),
-      authority `common` để nhận cả tài khoản cá nhân lẫn công ty. Có cần *publisher
-      verification* không; tổ chức chặn user tự cấp quyền (cần admin consent) thì báo lỗi thế
-      nào cho dễ hiểu.
-- [ ] Luồng đăng nhập: MSAL Python (`msal`) — trình duyệt hệ thống + loopback, hay *device
-      code*; có dùng được WAM (đăng nhập sẵn của Windows) không.
-- [ ] Phạm vi quyền: `Files.Read` (chỉ OneDrive của mình) hay `Files.Read.All` (cả file được
-      chia sẻ, thư viện SharePoint) + `offline_access` để có refresh token.
-- [ ] Liệt kê và cập nhật tăng dần: `/me/drive/root/delta` (hoặc delta theo thư mục), lưu
-      `deltaLink`; khoá nhận diện file: `id`, `eTag`/`cTag`, `file.hashes`
-      (`quickXorHash` / `sha1Hash` — loại nào có ở tài khoản nào).
-- [ ] Ảnh thu nhỏ: `/items/{id}/thumbnails` (small/medium/large, cỡ tuỳ chọn `c512x512`?) có
-      đủ cho CLIP và YOLO không; `@microsoft.graph.downloadUrl` (link ngắn hạn, không cần
-      token) để tải bản gốc.
-- [ ] Giới hạn gọi API: lỗi 429/503 kèm `Retry-After`, số luồng song song hợp lý.
-- [ ] Shared drives / "Được chia sẻ với tôi" / thư viện SharePoint: có trong phạm vi lần đầu
-      không.
-- [ ] Lưu token: bộ nhớ đệm token của MSAL lớn hơn giới hạn 2560 byte của Credential
-      Manager → dùng file mã hoá DPAPI (`msal-extensions`) trong `%LOCALAPPDATA%\ImageFinder`?
-- [ ] Hiển thị: mở ảnh gốc = mở `webUrl` trong trình duyệt; cache thumbnail dùng chung mục 4.
-- [ ] Kích thước exe tăng thêm khi thêm `msal` (+ `msal-extensions`).
-
-### 5b. Làm (sau khi research xong)
-- [ ] Kiểu nguồn ảnh mới trong index (ví dụ `onedrive://<driveId>/<itemId>`), không phá index
-      hiện có; dùng chung khung với mục 4.
-- [ ] Giao diện: nút **"Kết nối OneDrive…"**, đăng nhập, chọn thư mục, ngắt kết nối; nhiều tài
-      khoản (cá nhân + công ty) cùng lúc.
-- [ ] Ảnh đã index qua thư mục đồng bộ (mục 2b) và qua API trùng nhau → không index hai lần
-      (đối chiếu theo hash?).
-- [ ] Indexer đọc ảnh qua Graph; mất mạng / token hết hạn thì không prune.
-- [ ] Test với API giả lập; kiểm thử thật với một tài khoản cá nhân và một tài khoản công ty.
+### 5b. Làm
+- [x] Kiểu nguồn ảnh: `onedrive://<email>/<rootRef>/<driveId>~<itemId>/<tên>` (dùng `~` vì id
+      ổ công ty bắt đầu bằng `b!` và id mục cá nhân chứa `!`); chung khung với mục 4
+      (`imagefinder/cloud/`).
+- [x] Giao diện: *Kết nối OneDrive (không cần cài app)…*: nhập Application (client) ID, đăng
+      nhập nhiều tài khoản (cá nhân + công ty) cùng lúc, duyệt cây thư mục, đăng xuất.
+- [x] Ảnh vừa có trong thư mục đồng bộ (mục 2b) vừa qua API → chỉ index bản trên máy (khớp tên +
+      kích thước + thời gian sửa ±2 s). File chỉ-trên-mây bị bỏ qua ở thư mục đồng bộ thì bản
+      qua API vẫn được index (không phải tải cả file về máy).
+- [x] Indexer đọc ảnh qua Graph; mất mạng / token hết hạn → không prune.
+- [x] Test với API giả lập (`tests/test_onedrive.py`, `tests/test_cloud_index.py`).
+- [ ] Kiểm thử thật với một tài khoản cá nhân và một tài khoản công ty (mục 3).
 
 **Tiêu chí xong:** máy không đồng bộ OneDrive → đăng nhập Microsoft trong app → chọn thư mục
 → index → tìm được ảnh, xem trước và mở được ảnh gốc; khởi động lại máy không phải đăng nhập
 lại; cập nhật index chỉ tải ảnh mới; chạy được với cả tài khoản cá nhân và công ty.
+
+**Đã làm (mục 4 + 5):** `imagefinder/cloud/` — `http.py` (REST + retry/backoff/Retry-After,
+không chuyển token qua redirect khác host), `oauth.py` (loopback + PKCE, làm mới token, thông
+báo lỗi), `tokens.py` (DPAPI), `clients.py` (OAuth client: biến môi trường › INI › file đóng
+gói), `gdrive.py`, `onedrive.py`, `registry.py`, `cache.py` (cache ảnh xem trước); indexer
+`--cloud-size`, `--cloud-workers`; bản ghi ảnh mây có thêm `url`, `purl`, (vật thể) `ref`.
+
+---
+
+## 6. Sau này (tối ưu nguồn ảnh trên mây)
+
+- [ ] Cập nhật tăng dần bằng `changes.list` (Google) / `delta` trên root (OneDrive) thay cho
+      liệt kê lại toàn bộ metadata — đáng làm khi thư viện > ~100k ảnh.
+- [ ] Đăng ký OAuth client chính thức cho bản phát hành (Google: xác minh + CASA;
+      Microsoft: publisher verification) để user không phải tự tạo client.
+- [ ] Thư viện SharePoint / Shared drives của Microsoft 365 (cần `Files.Read.All`, admin consent).
+- [ ] Đăng nhập Microsoft bằng WAM (tài khoản Windows sẵn có) nếu `pymsalruntime` đóng gói được.

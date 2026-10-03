@@ -11,6 +11,8 @@ import re
 from pathlib import Path
 from typing import Iterable, List, Optional, Set, Tuple
 
+from .cloud import cloud_drive, is_cloud
+
 _SEP = re.compile(r"[\\/]+")
 _IP = re.compile(r"(?:\d{1,3}\.){3}\d{1,3}")
 
@@ -23,10 +25,13 @@ def canonical_drive(path_str) -> str:
       - '\\\\server\\dir'            -> '\\\\server'  (khi chỉ có 1 cấp)
       - '/mnt/name/x'                -> '/mnt/name'
       - 'smb://server/share/..'      -> '\\\\server\\share'
+      - 'gdrive://acct/root/id/x.jpg' -> 'gdrive://acct'  (tương tự onedrive://)
     """
     s = str(path_str or "").strip()
     if not s:
         return ""
+    if is_cloud(s):
+        return cloud_drive(s)
     lower = s.lower()
 
     # Đường dẫn UNC viết bằng '/' ('//server/share') -> đổi sang '\\'.
@@ -100,8 +105,8 @@ def condense_drives(drives: Iterable[str]) -> List[str]:
         srv, shr = unc_server_share(d)
         if srv and shr is None and srv.lower() in servers_with_share:
             hidden.add(d)
-    # Ổ cục bộ trước, ổ mạng sau.
-    return sorted(ds - hidden, key=lambda x: (x.startswith("\\"), x.lower()))
+    # Ổ cục bộ trước, ổ mạng sau, tài khoản đám mây cuối cùng.
+    return sorted(ds - hidden, key=lambda x: (is_cloud(x), x.startswith("\\"), x.lower()))
 
 
 def drive_matches(candidate: str, selected: Set[str]) -> bool:

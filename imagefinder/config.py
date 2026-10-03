@@ -56,6 +56,17 @@ DEFAULTS: Dict[str, Dict[str, str]] = {
         "shares": "",
         "reconnect_on_start": "true",
     },
+    "CLOUD": {
+        # OAuth client (rỗng = dùng biến môi trường / cloud_clients.json đóng gói kèm).
+        # Token đăng nhập KHÔNG nằm ở đây mà trong <data_dir>/cloud (mã hoá DPAPI).
+        "google_client_id": "",
+        "google_client_secret": "",
+        "microsoft_client_id": "",
+        "microsoft_tenant": "common",
+        "microsoft_scopes": "",  # rỗng = mặc định; cách nhau bằng dấu cách
+        "index_image_size": "1024",  # cạnh dài ảnh tải về khi index ảnh trên mây
+        "thumb_cache_mb": "512",  # giới hạn cache ảnh xem trước
+    },
 }
 
 SCAN_MODES = ("global", "object", "both")
@@ -304,6 +315,23 @@ class Config:
     @property
     def reconnect_on_start(self) -> bool:
         return self._bool("NETWORK", "reconnect_on_start")
+
+    # ---------------- CLOUD ----------------
+    def get_cloud(self, key: str) -> str:
+        return self.cp.get("CLOUD", key, fallback=DEFAULTS["CLOUD"].get(key, ""))
+
+    def set_cloud(self, key: str, value: Any) -> None:
+        if not self.cp.has_section("CLOUD"):
+            self.cp.add_section("CLOUD")
+        self._set("CLOUD", key, "" if value is None else value)
+
+    @property
+    def cloud_index_size(self) -> int:
+        return self._int("CLOUD", "index_image_size", 256, 2048)
+
+    @property
+    def thumb_cache_mb(self) -> int:
+        return self._int("CLOUD", "thumb_cache_mb", 16, 10240)
 
     # ---------------- RECENT ----------------
     @property

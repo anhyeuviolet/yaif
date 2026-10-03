@@ -42,6 +42,30 @@ trống, có tiến trình, huỷ được). Sau khi nhập app tự *Kiểm tra
   tải về máy, không bị gỡ khỏi index; bật *Cài đặt nâng cao › Cho phép tải về các file chỉ có
   trên mây* nếu muốn index cả chúng.
 
+### Google Drive / OneDrive không cần cài app đồng bộ (qua API)
+
+*☁ OneDrive / Google Drive ▾ › Kết nối Google Drive / OneDrive (không cần cài app)…*: đăng nhập
+trong trình duyệt (một lần), chọn thư mục trên mây, app liệt kê và đọc ảnh qua API — không gắn
+ổ đĩa, không tải cả thư viện về máy (chỉ tải ảnh thu nhỏ ~1024 px để index, chỉnh ở *Cài đặt*).
+
+- **OAuth client:** bản phát hành có thể đóng gói sẵn (`packaging/cloud_clients.json`, CI tạo từ
+  secrets `IMAGEFINDER_GOOGLE_CLIENT_ID/SECRET`, `IMAGEFINDER_MS_CLIENT_ID`). Nếu không có, app
+  hướng dẫn user tự tạo:
+  - Google: Google Cloud Console › bật *Google Drive API* › *OAuth client ID* loại **Desktop app**
+    › tải `client_secret_*.json` và chọn nó trong app. Scope `drive.readonly`. Ở chế độ
+    *Testing* token hết hạn sau 7 ngày → nên chuyển *In production* (cảnh báo "unverified app"
+    là bình thường khi chỉ mình dùng).
+  - Microsoft: Entra admin center › *App registrations* › tài khoản "any organizational directory
+    and personal Microsoft accounts", nền tảng *Mobile and desktop applications* với redirect
+    `http://localhost`, *Allow public client flows = Yes*, quyền `Files.Read`, `User.Read`,
+    `offline_access` → nhập *Application (client) ID* vào app.
+- Token lưu mã hoá **DPAPI** theo user Windows (`%LOCALAPPDATA%\ImageFinder\cloud`) — khởi động
+  lại máy không phải đăng nhập lại; không cần Admin.
+- Mất mạng / hết lượt gọi API / token hết hạn khi index: không gỡ ảnh khỏi index, phần còn lại
+  để lần sau. Ảnh đã có bản đồng bộ trên máy thì không index lần hai.
+- Trang tìm kiếm: ảnh xem trước được cache (`[CLOUD] thumb_cache_mb`, mặc định 512 MB); *Mở ảnh*
+  mở ảnh gốc trên Google Drive / OneDrive trong trình duyệt.
+
 Bản cài đã đóng gói sẵn Python, thư viện, model CLIP và YOLO (máy đích không cần Internet,
 không cần cài Python hay VC++ Redistributable).
 
@@ -120,6 +144,8 @@ imagefinder/
   drives.py                chuẩn hoá ổ đĩa / share mạng
   netdrive.py              kết nối share SMB, Credential Manager, ổ map -> UNC
   clouddrives.py           dò OneDrive / Google Drive / Dropbox, nhận diện file chỉ-trên-mây
+  cloud/                   Google Drive / OneDrive qua API: OAuth loopback+PKCE, token DPAPI,
+                           gdrive.py, onedrive.py, cache ảnh xem trước
   legacy.py                nhập cài đặt + index từ bản portable cũ
   config.py                cấu hình INI
   paths.py                 thư mục chương trình / dữ liệu (per-user hoặc portable)
@@ -135,6 +161,7 @@ tests/                     pytest (không cần torch)
 ```
 index/global/index.faiss     IndexFlatIP (vector CLIP đã chuẩn hoá)
 index/global/paths.jsonl     {"path","drive","phash","mtime","size"} — dòng i ↔ vector i
+                             (ảnh trên mây: path = gdrive://… / onedrive://…, thêm "url","purl")
 index/objects/index.faiss
 index/objects/objects.jsonl  {"path","box","label","conf","drive","mtime","size"}
 index/objects/processed.jsonl  ảnh đã chạy YOLO (kể cả ảnh không có vật thể)
@@ -148,4 +175,5 @@ từng bị lệch nội dung (ảnh mới tìm không ra), dùng *Bảo trì in
 ## Việc tiếp theo
 
 Xem [TODO.md](TODO.md): kiểm thử trên máy Windows thật bằng tài khoản User thường, đo chất
-lượng tìm kiếm với model thật, (tuỳ chọn) index trực tiếp qua API Microsoft Graph / Google Drive.
+lượng tìm kiếm với model thật, kiểm thử Google Drive / OneDrive qua API với tài khoản thật,
+cập nhật tăng dần bằng `changes` / `delta`.

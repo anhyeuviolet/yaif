@@ -10,6 +10,8 @@ Cải tiến chất lượng / độ chính xác so với bản cũ:
   * Ảnh query được xoay theo EXIF giống lúc index.
   * Tìm bằng mô tả chữ (CLIP text) và kết hợp ảnh + chữ.
   * Tự nạp lại index khi indexer cập nhật, không cần khởi động lại.
+  * Ảnh trên Google Drive / OneDrive (URI gdrive:// onedrive://): xem trước qua bộ
+    đệm thumbnail, "Mở ảnh" / "Mở thư mục" mở trang web của dịch vụ.
 """
 
 
@@ -27,6 +29,7 @@ from typing import Dict, List, Optional, Sequence, Tuple
 import numpy as np
 
 from . import APP_DISPLAY_NAME, paths
+from .cloud import CloudAuthError, CloudURI, drive_label, is_cloud
 from .drives import canonical_drive, condense_drives, drive_matches
 from .imaging import long_path
 
@@ -52,6 +55,14 @@ class Hit:
     box: Optional[list] = None
     label: str = ""
     phash: str = ""
+    mtime: Optional[int] = None
+    url: str = ""          # ảnh trên mây: trang xem ảnh
+    purl: str = ""         # ảnh trên mây: trang thư mục chứa
+    ref: Optional[list] = None  # kích thước ảnh mà toạ độ box tham chiếu (ảnh trên mây)
+
+    @property
+    def cloud(self) -> bool:
+        return is_cloud(self.path)
 
 
 @dataclass
@@ -121,18 +132,62 @@ class SearchEngine:
         self.embedder = None
         self.detector = None
         self._drive_state: Dict[str, Tuple[bool, float]] = {}
+        # path -> (url, purl) của các ảnh trên mây đã hiện trong kết quả (cho nút "Mở ...").
+        self.cloud_links: Dict[str, Tuple[str, str]] = {}
         self.load_indexes()
 
     def drive_online(self, drive: str) -> bool:
-        """Ổ mạng mất kết nối làm os.path.exists treo vài giây/lần -> kiểm 1 lần / 30s."""
+        """Ổ mạng mất kết nối làm os.path.exists treo vài giây/lần -> kiểm 1 lần / 30s.
+        Tài khoản đám mây: online nếu tạo được Provider (đã đăng nhập)."""
         now = time.time()
         st = self._drive_state.get(drive)
         if st and now - st[1] < 30:
             return st[0]
-        root = drive if drive.endswith(("\\", "/")) else drive + os.sep
-        ok = os.path.isdir(root) if drive else True
+        if is_cloud(drive):
+            ok = True
+            try:
+                from .cloud import registry
+                u = CloudURI.parse(drive)
+                registry.get_provider(u.scheme, u.account)
+            except CloudAuthError:
+                ok = False
+            except Exception:
+                ok = True  # lỗi khác (mạng...) -> vẫn hiện, xem trước sẽ báo lỗi riêng
+        else:
+            root = drive if drive.endswith(("\\", "/")) else drive + os.sep
+            ok = os.path.isdir(root) if drive else True
         self._drive_state[drive] = (ok, now)
         return ok
+
+    def mark_auth_error(self, drive: str) -> None:
+        """Tải ảnh trên mây báo cần đăng nhập lại -> coi tài khoản là không truy cập được
+        (lần tìm sau báo cần đăng nhập thay vì hiện ô xám)."""
+        self._drive_state[drive] = (False, time.time())
+
+    def load_previews(self, hits: Sequence["Hit"], mode: str) -> Tuple[list, str]:
+        """Ảnh xem trước của các kết quả (song song) + cảnh báo cần đăng nhập lại (nếu có)."""
+        from .imaging import load_preview
+
+        auth: set = set()
+
+        def preview(h):
+            try:
+                return load_preview(h.path, h.box if mode == OBJECT_MODE else None,
+                                    ref=h.ref, mtime=h.mtime)
+            except Exception as e:
+                if h.cloud:  # mất mạng / hết đăng nhập: vẫn hiện kết quả (ô xám) để mở trên web
+                    if isinstance(e, CloudAuthError):
+                        auth.add(h.drive)
+                        self.mark_auth_error(h.drive)
+                    from PIL import Image
+                    return Image.new("RGB", (256, 256), (200, 200, 200))
+                return None
+
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            previews = list(pool.map(preview, hits))
+        note = "".join(f"\n\n⚠️ Cần đăng nhập lại {drive_label(d)} trong launcher (tab Thư viện ảnh)"
+                       for d in sorted(auth))
+        return previews, note
 
     # ---------------- index loading ----------------
     def _files_stamp(self):
@@ -271,22 +326,26 @@ class SearchEngine:
                 if not rec or not rec.get("path"):
                     continue
                 path = rec["path"]
-                key = os.path.normcase(path)
+                cloud = is_cloud(path)
+                key = path if cloud else os.path.normcase(path)  # id trên mây phân biệt hoa thường
                 if key in seen_paths:
                     continue  # object mode: giữ box điểm cao nhất của mỗi ảnh
                 drive = li.drives[int(idx)]
                 if not self.drive_online(drive):
                     offline.add(drive)
                     continue
-                if not os.path.exists(long_path(path)):
+                if not cloud and not os.path.exists(long_path(path)):
                     continue
                 h = Hit(int(idx), float(sc), path, li.drives[int(idx)], rec.get("box"),
-                        rec.get("label", ""), rec.get("phash", ""))
+                        rec.get("label", ""), rec.get("phash", ""), rec.get("mtime"),
+                        rec.get("url") or "", rec.get("purl") or "", rec.get("ref"))
                 if dedupe and mode == GLOBAL_MODE and h.phash and any(
                         hamming(h.phash, o.phash) <= thr for o in hits):
                     continue
                 seen_paths.add(key)
                 hits.append(h)
+                if cloud:
+                    self.cloud_links[path] = (h.url, h.purl)
                 if len(hits) >= k:
                     break
             examined = len(I)
@@ -296,16 +355,56 @@ class SearchEngine:
         scope = "tất cả phân vùng" if allowed is None else f"{len(selected)} phân vùng"
         msg = f"✅ {len(hits)} kết quả ({scope})"
         if offline:
-            msg += "\n\n⚠️ Không truy cập được: " + ", ".join(sorted(offline))
+            msg += "\n\n⚠️ Không truy cập được: " + ", ".join(
+                drive_label(d) + (" (cần đăng nhập lại trong tab Thư viện ảnh)" if is_cloud(d) else "")
+                for d in sorted(offline))
         return hits, (note + "\n\n" if note else "") + msg
 
 
 # ---------------------------------------------------------------------------
 # UI
 # ---------------------------------------------------------------------------
-def open_in_explorer(path: str) -> str:
+def drive_choices(drives: Sequence[str]) -> list:
+    """Lựa chọn cho CheckboxGroup: ổ thường giữ nguyên, tài khoản mây -> (nhãn, giá trị)."""
+    return [(drive_label(d), d) if is_cloud(d) else d for d in drives]
+
+
+def _cloud_web_url(path: str, folder: bool, links: Optional[Dict[str, Tuple[str, str]]] = None) -> str:
+    url, purl = (links or {}).get(path, ("", ""))
+    if folder and purl:
+        return purl
+    if url:
+        return url
+    try:
+        from .cloud import registry
+        u = CloudURI.parse(path)
+        return registry.provider_for(path).web_url(u.item_ref) or ""
+    except Exception:
+        return ""
+
+
+def open_cloud(path: str, folder: bool = False,
+               links: Optional[Dict[str, Tuple[str, str]]] = None) -> str:
+    import webbrowser
+
+    url = _cloud_web_url(path, folder, links)
+    name = Path(path).name
+    if not url:
+        return f"⚠️ Không lấy được liên kết của `{name}` (kiểm tra đăng nhập trong tab Thư viện ảnh)."
+    try:
+        webbrowser.open(url)
+    except Exception as e:
+        return f"❌ Không mở được trình duyệt: {e}"
+    if folder:
+        return f"🌐 Đã mở thư mục chứa `{name}` trên trình duyệt"
+    return f"🌐 Đã mở `{name}` trên trình duyệt"
+
+
+def open_in_explorer(path: str, links: Optional[Dict[str, Tuple[str, str]]] = None) -> str:
     if not path:
         return "⚠️ Chưa chọn ảnh."
+    if is_cloud(path):
+        return open_cloud(path, True, links)
     p = Path(path)
     if not os.path.exists(long_path(path)):
         return f"⚠️ File không còn tồn tại: `{p}`"
@@ -321,7 +420,9 @@ def open_in_explorer(path: str) -> str:
         return f"❌ Không mở được Explorer: {e}"
 
 
-def open_file(path: str) -> str:
+def open_file(path: str, links: Optional[Dict[str, Tuple[str, str]]] = None) -> str:
+    if path and is_cloud(path):
+        return open_cloud(path, False, links)
     if not path or not os.path.exists(long_path(path)):
         return "⚠️ Chưa chọn ảnh hoặc file không còn tồn tại."
     try:
@@ -343,7 +444,7 @@ footer {display: none !important}
 def build_ui(engine: SearchEngine, default_topk: int = 24):
     import gradio as gr
 
-    from .imaging import load_image, load_preview
+    from .imaging import MAX_SIDE_FOR_EMB, load_image
 
     modes = engine.modes() or [GLOBAL_MODE]
     drives = engine.drives
@@ -359,7 +460,7 @@ def build_ui(engine: SearchEngine, default_topk: int = 24):
                                     placeholder="vd: red car, cat on sofa, logo...", lines=1)
                 mode = gr.Radio(choices=modes, value=modes[0], label="Chế độ tìm")
                 with gr.Accordion("Phân vùng / ổ đĩa", open=len(drives) > 1):
-                    drive_filter = gr.CheckboxGroup(choices=drives, value=drives, label=None,
+                    drive_filter = gr.CheckboxGroup(choices=drive_choices(drives), value=drives, label=None,
                                                     show_label=False)
                 topk = gr.Slider(1, 120, value=default_topk, step=1, label="Số kết quả")
                 with gr.Row():
@@ -382,14 +483,8 @@ def build_ui(engine: SearchEngine, default_topk: int = 24):
                 hits, msg = engine.search(image, text, m, ds, int(k), bool(dd), int(thr))
             except Exception as e:
                 return [], [], "", f"❌ Lỗi: {e}"
-            def preview(h):
-                try:
-                    return load_preview(h.path, h.box if m == OBJECT_MODE else None)
-                except Exception:
-                    return None
-
-            with ThreadPoolExecutor(max_workers=8) as pool:
-                previews = list(pool.map(preview, hits))
+            previews, note = engine.load_previews(hits, m)
+            msg += note
             items, shown = [], []
             for h, im in zip(hits, previews):
                 if im is None:
@@ -413,10 +508,20 @@ def build_ui(engine: SearchEngine, default_topk: int = 24):
             return gr.update()
 
         gallery.select(on_select, [hits_state], [sel])
-        btn_open_dir.click(open_in_explorer, [sel], [action_msg])
-        btn_open.click(open_file, [sel], [action_msg])
+        btn_open_dir.click(lambda p: open_in_explorer(p, engine.cloud_links), [sel], [action_msg])
+        btn_open.click(lambda p: open_file(p, engine.cloud_links), [sel], [action_msg])
 
         def use_as_query(path):
+            if path and is_cloud(path):
+                from .cloud import cache
+                try:
+                    return cache.get_preview(path, MAX_SIDE_FOR_EMB), ""
+                except CloudAuthError as e:
+                    engine.mark_auth_error(canonical_drive(path))
+                    return gr.update(), f"⚠️ Cần đăng nhập lại {drive_label(canonical_drive(path))} " \
+                                        f"trong launcher (tab Thư viện ảnh): {e}"
+                except Exception as e:
+                    return gr.update(), f"❌ Không tải được ảnh từ đám mây: {e}"
             if not path or not os.path.exists(long_path(path)):
                 return gr.update(), "⚠️ Chưa chọn ảnh."
             img, _ = load_image(path)

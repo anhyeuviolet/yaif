@@ -28,3 +28,6 @@ portable.txt
 # File tam
 *.bak*
 *.tmp
+
+# OAuth client dong goi (CI tao tu secrets)
+packaging/cloud_clients.json
