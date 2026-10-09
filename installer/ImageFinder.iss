@@ -6,10 +6,10 @@
 ;     legacy_import.txt (UTF-8 — INI do Inno ghi là ANSI, hỏng đường dẫn có dấu);
 ;     launcher nhập index (dùng tại chỗ) + cài đặt ở lần mở đầu tiên.
 ;     Cài im lặng: /LEGACYDIR="D:\ImageFinder"
-; Build: ISCC /DAppVersion=2.0.0 installer\ImageFinder.iss   (sau khi đã chạy PyInstaller)
+; Build: ISCC /DAppVersion=2.1.0 installer\ImageFinder.iss   (sau khi đã chạy PyInstaller)
 
 #ifndef AppVersion
-  #define AppVersion "2.0.0"
+  #define AppVersion "2.1.0"
 #endif
 #define AppName "Image Finder"
 #define AppExe "ImageFinder.exe"
