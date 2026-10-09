@@ -188,13 +188,6 @@ jobs:
           Start-Sleep -Seconds 3
           if ((Get-ItemProperty "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run").ImageFinder) { throw "autostart not removed on uninstall" }
 
-      - uses: actions/upload-artifact@v6
-        with:
-          name: ImageFinder-Setup-${{ steps.ver.outputs.version }}
-          path: dist/ImageFinder-Setup-*.exe
-          retention-days: 14
-          compression-level: 0
-
       - name: Release
         if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.release_tag != '')
         uses: softprops/action-gh-release@v3
@@ -204,3 +197,14 @@ jobs:
           name: Image Finder ${{ github.event_name == 'workflow_dispatch' && inputs.release_tag || github.ref_name }}
           generate_release_notes: true
           files: dist/ImageFinder-Setup-*.exe
+
+      # Artifact ~900 MB/bản: giữ ngắn hạn để không chạm quota lưu trữ của Actions.
+      # Release đã chạy ở bước trên nên quota đầy cũng không làm hỏng việc phát hành.
+      - name: Upload installer artifact
+        uses: actions/upload-artifact@v6
+        continue-on-error: true
+        with:
+          name: ImageFinder-Setup-${{ steps.ver.outputs.version }}
+          path: dist/ImageFinder-Setup-*.exe
+          retention-days: 3
+          compression-level: 0
