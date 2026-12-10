@@ -368,7 +368,7 @@ def test_spawn_index_with_open_stdin_completes(tmp_path):
         t.join(timeout=15)
         assert not t.is_alive(), f"Indexer hung with open stdin pipe; partial lines={lines}"
         rc = proc.wait(timeout=5)
-        assert rc == 0
+        assert rc == 0, f"rc={rc}, lines={lines}"
         assert "@@DONE 0 0" in lines
     finally:
         if proc.stdin:

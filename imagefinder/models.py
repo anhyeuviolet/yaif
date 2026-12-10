@@ -144,7 +144,10 @@ def resolve_device(device: str = "auto", log: Optional[Log] = None) -> str:
 
 def configure_threads(workers: int = 0) -> None:
     """Giới hạn số luồng torch để máy vẫn dùng được khi đang index."""
-    torch = _torch()
+    try:
+        torch = _torch()
+    except ImportError:
+        return
     n = os.cpu_count() or 4
     threads = workers if workers > 0 else max(1, n - 1)
     try:
