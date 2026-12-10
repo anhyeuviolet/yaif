@@ -1,4 +1,4 @@
-' Chay Image Finder khong hien cua so console (ban chay tu source).
+' Chay Yet Another Image Finder khong hien cua so console (ban chay tu source).
 Set sh = CreateObject("WScript.Shell")
 Set fso = CreateObject("Scripting.FileSystemObject")
 dir = fso.GetParentFolderName(WScript.ScriptFullName)

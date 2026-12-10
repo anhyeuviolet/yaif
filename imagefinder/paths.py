@@ -131,12 +131,6 @@ def thumbs_dir() -> Path:
     return d
 
 
-def gdrive_tokens_dir() -> Path:
-    d = data_dir() / "gdrive_tokens"
-    d.mkdir(parents=True, exist_ok=True)
-    return d
-
-
 def web_dir() -> Path:
     """Thư mục chứa giao diện web tĩnh (HTML/CSS/JS)."""
     local = Path(__file__).resolve().parent / "web"
@@ -154,7 +148,7 @@ def temp_dir() -> Path:
 def setup_runtime_env() -> None:
     """Đặt biến môi trường để thư viện bên thứ ba chỉ ghi vào thư mục của user.
 
-    Gọi càng sớm càng tốt, trước khi import torch / gradio / ultralytics.
+    Gọi càng sớm càng tốt, trước khi import torch / ultralytics.
     """
     env = os.environ
     env.setdefault("PYTHONIOENCODING", "utf-8")

@@ -21,9 +21,13 @@ models/
 imagefinder_config.ini
 logs/
 tmp/
+cache/
+cloud/
+app_profile/
 ultralytics/
 portable.txt
 .imagefinder.*
+image_finder_portable_cuda/
 
 # File tam
 *.bak*

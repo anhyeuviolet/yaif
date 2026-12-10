@@ -1,5 +1,5 @@
 @echo off
-rem Chay Image Finder tu source (portable). Khong can quyen Admin:
+rem Chay Yet Another Image Finder tu source (portable). Khong can quyen Admin:
 rem   - .venv duoc tao ngay trong thu muc nay (thu muc phai ghi duoc)
 rem   - Python cai cho rieng user (python.org > "Install for me only") la du.
 chcp 65001 >nul 2>&1

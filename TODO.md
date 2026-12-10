@@ -129,7 +129,7 @@ tải về khi index ở chế độ mặc định; tất cả chạy bằng tà
     công ty cùng lúc; tenant chặn tự đồng ý → thông báo dễ hiểu (AADSTS90094…).
   - Đo: thời gian liệt kê ~10k ảnh, lượng tải về (thumbnail 1024 px), có gặp 429 không; chất
     lượng tìm kiếm thumbnail so với ảnh gốc.
-  - Giao diện *Kết nối Google Drive / OneDrive…* (Tk) chưa chạy được trong môi trường phát triển.
+  - Giao diện *Google Drive / OneDrive (API)* (Desktop Studio) chưa kiểm thử thật với tài khoản người dùng.
 - [ ] Đo chất lượng tìm kiếm với model CLIP thật trên bộ ảnh thực tế (môi trường phát
       triển trước không tải được model).
 - [x] Nâng các action GitHub lên bản chạy Node 24 (checkout@v5, setup-python@v6, cache@v5,

@@ -15,7 +15,7 @@ Set-Location $Root
 if (-not $Version) {
     $Version = (Select-String -Path imagefinder\__init__.py -Pattern '__version__ = "(.+)"').Matches[0].Groups[1].Value
 }
-Write-Host "== Image Finder $Version =="
+Write-Host "== Yet Another Image Finder $Version =="
 
 $venv = Join-Path $Root ".venv-build"
 if (-not (Test-Path "$venv\Scripts\python.exe")) {
@@ -23,8 +23,7 @@ if (-not (Test-Path "$venv\Scripts\python.exe")) {
 }
 $py = "$venv\Scripts\python.exe"
 & $py -m pip install --upgrade pip wheel setuptools
-& $py -m pip install --index-url https://download.pytorch.org/whl/cpu torch torchvision
-& $py -m pip install -r requirements.txt -r requirements-dev.txt
+& $py -m pip install --extra-index-url https://download.pytorch.org/whl/cpu torch torchvision -r requirements.txt -r requirements-dev.txt
 if ($LASTEXITCODE -ne 0) { throw "pip install failed" }
 
 & $py -m pytest -q tests
