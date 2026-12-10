@@ -1,0 +1,364 @@
+"""Vỏ Desktop App gốc cho Yet Another Image Finder (pywebview / Edge App Mode + Khay hệ thống).
+
+* Không cần quyền Admin; chạy trong 1 tiến trình chính duy nhất (UI + FastAPI).
+* Ưu tiên ``pywebview`` (WebView2 native trên Windows 10/11). Nếu thiếu hoặc lỗi
+  khởi tạo, tự động dùng Microsoft Edge / Chrome chế độ ``--app=`` (cửa sổ app
+  độc lập, không thanh địa chỉ) hoặc trình duyệt mặc định.
+* Hỗ trợ đầy đủ ``--autostart``, khay hệ thống (``pystray``), kết nối lại SMB
+  lúc khởi động và kế thừa dữ liệu bản portable cũ.
+"""
+
+from __future__ import annotations
+
+import os
+import shutil
+import subprocess
+import sys
+import threading
+import time
+import webbrowser
+from pathlib import Path
+from typing import List, Optional
+
+from . import APP_DISPLAY_NAME, __version__, autostart, netdrive, paths
+from .config import Config
+from .server import create_app, start_uvicorn_background
+from .winutil import SingleInstance, find_free_port
+
+
+def _enable_dpi_awareness() -> None:
+    if os.name != "nt":
+        return
+    try:
+        import ctypes
+        ctypes.windll.shcore.SetProcessDpiAwareness(1)
+    except Exception:
+        try:
+            import ctypes
+            ctypes.windll.user32.SetProcessDPIAware()
+        except Exception:
+            pass
+
+
+def _find_edge_or_chrome() -> Optional[str]:
+    if os.name == "nt":
+        pf86 = os.environ.get("PROGRAMFILES(X86)", r"C:\Program Files (x86)")
+        pf = os.environ.get("PROGRAMFILES", r"C:\Program Files")
+        local = os.environ.get("LOCALAPPDATA", "")
+        candidates = [
+            os.path.join(pf86, "Microsoft", "Edge", "Application", "msedge.exe"),
+            os.path.join(pf, "Microsoft", "Edge", "Application", "msedge.exe"),
+            os.path.join(pf, "Google", "Chrome", "Application", "chrome.exe"),
+            os.path.join(pf86, "Google", "Chrome", "Application", "chrome.exe"),
+            os.path.join(local, "Google", "Chrome", "Application", "chrome.exe") if local else "",
+        ]
+        for c in candidates:
+            if c and os.path.isfile(c):
+                return c
+    for name in ("microsoft-edge", "google-chrome", "chromium"):
+        found = shutil.which(name)
+        if found:
+            return found
+    return None
+
+
+class TrayController:
+    def __init__(self, on_show, on_index, on_quit):
+        self.icon = None
+        try:
+            import pystray
+            from PIL import Image
+        except Exception:
+            return
+        img_path = paths.bundle_dir() / "assets" / "icon.png"
+        try:
+            image = Image.open(img_path) if img_path.exists() else Image.new("RGB", (64, 64), (245, 158, 11))
+        except Exception:
+            image = Image.new("RGB", (64, 64), (245, 158, 11))
+
+        menu = pystray.Menu(
+            pystray.MenuItem("Mở Yet Another Image Finder", lambda *_: on_show(), default=True),
+            pystray.MenuItem("Cập nhật index", lambda *_: on_index()),
+            pystray.Menu.SEPARATOR,
+            pystray.MenuItem("Thoát", lambda *_: on_quit()),
+        )
+        try:
+            self.icon = pystray.Icon("ImageFinder", image, APP_DISPLAY_NAME, menu)
+            threading.Thread(target=self.icon.run, daemon=True).start()
+        except Exception:
+            self.icon = None
+
+    @property
+    def available(self) -> bool:
+        return self.icon is not None
+
+    def notify(self, msg: str) -> None:
+        if self.icon is not None:
+            try:
+                self.icon.notify(msg, APP_DISPLAY_NAME)
+            except Exception:
+                pass
+
+    def stop(self) -> None:
+        if self.icon is not None:
+            try:
+                self.icon.stop()
+            except Exception:
+                pass
+
+
+class DesktopController:
+    def __init__(self, cfg: Config):
+        self.cfg = cfg
+        self.window = None
+        self.app_state = None
+        self.tray: Optional[TrayController] = None
+        self.server = None
+        self._quitting = threading.Event()
+        self._tray_hinted = False
+        self._edge_proc: Optional[subprocess.Popen] = None
+        self._edge_exe: Optional[str] = None
+        self.url: str = ""
+
+    def show_window(self) -> None:
+        if self.window is not None:
+            try:
+                self.window.show()
+                self.window.restore()
+            except Exception:
+                pass
+            return
+        if self._edge_exe and self.url:
+            if self._edge_proc is None or self._edge_proc.poll() is not None:
+                self._launch_edge_window()
+            return
+        if self.url:
+            webbrowser.open(self.url)
+
+    def _launch_edge_window(self) -> None:
+        if not self._edge_exe or not self.url:
+            return
+        profile = paths.data_dir() / "app_profile"
+        profile.mkdir(parents=True, exist_ok=True)
+        args = [
+            self._edge_exe,
+            f"--app={self.url}",
+            f"--user-data-dir={profile}",
+            "--window-size=1360,860",
+            "--no-first-run",
+            "--no-default-browser-check",
+        ]
+        self._edge_proc = subprocess.Popen(args)
+
+    def pick_folder(self, title: str = "Chọn thư mục", initialdir: str = "") -> str:
+        if self.window is not None:
+            try:
+                import webview
+                kw = {"directory": initialdir} if (initialdir and os.path.isdir(initialdir)) else {}
+                res = self.window.create_file_dialog(webview.FOLDER_DIALOG, **kw)
+                if res and len(res) > 0:
+                    return str(res[0])
+                return ""
+            except Exception:
+                pass
+        from .server import _pick_folder_tk
+        return _pick_folder_tk(title, initialdir)
+
+    def pick_file(self, title: str = "Chọn file") -> str:
+        if self.window is not None:
+            try:
+                import webview
+                res = self.window.create_file_dialog(
+                    webview.OPEN_DIALOG,
+                    allow_multiple=False,
+                    file_types=("JSON (*.json)", "All files (*.*)"),
+                )
+                if res and len(res) > 0:
+                    return str(res[0])
+                return ""
+            except Exception:
+                pass
+        from .server import _pick_file_tk
+        return _pick_file_tk(title)
+
+    def trigger_index(self) -> None:
+        if self.app_state is None:
+            return
+        try:
+            self.app_state.jobs.start_index(self.cfg, prune=True)
+        except Exception as e:
+            self.app_state.bus.log(f"Không bắt đầu index được: {e}")
+            self.show_window()
+
+    def quit_app(self) -> None:
+        if self._quitting.is_set():
+            return
+        self._quitting.set()
+        if self.app_state is not None:
+            try:
+                self.app_state.jobs.shutdown()
+            except Exception:
+                pass
+        if self.server is not None:
+            try:
+                self.server.should_exit = True
+            except Exception:
+                pass
+        if self._edge_proc and self._edge_proc.poll() is None:
+            try:
+                self._edge_proc.terminate()
+            except OSError:
+                pass
+        if self.tray is not None:
+            self.tray.stop()
+        if self.window is not None:
+            try:
+                self.window.destroy()
+            except Exception:
+                pass
+
+
+def _startup_background(ctrl: DesktopController, autostarted: bool) -> None:
+    cfg = ctrl.cfg
+    state = ctrl.app_state
+    if state is None:
+        return
+    # 1. Kết nối lại ổ mạng SMB đã lưu
+    if cfg.network_shares and cfg.reconnect_on_start and netdrive.IS_WINDOWS:
+        results = netdrive.reconnect(cfg.network_shares)
+        failed = [(s, e) for s, e in results if e]
+        for s, e in results:
+            state.bus.log(f"✔ Đã kết nối {s}" if not e else f"⚠ Không kết nối được {s}: {e}")
+        if failed and ctrl.tray:
+            ctrl.tray.notify("Không kết nối được ổ mạng: " + ", ".join(s for s, _ in failed))
+
+    # 2. Nhập bản portable cũ nếu installer có đánh dấu
+    from .legacy import LegacyError, take_pending_marker, import_legacy
+    pending = take_pending_marker()
+    if pending:
+        state.bus.log(f"Nhập dữ liệu bản portable cũ đã chọn khi cài đặt: {pending}")
+        try:
+            info, _ = import_legacy(pending, cfg, copy=False, log=state.bus.log)
+            state.engine.set_index_root(Path(cfg.index_directory), cfg.device)
+            state.bus.publish("state_changed", {})
+            if info.has_index:
+                state.jobs.start_doctor("check", Path(cfg.index_directory))
+        except (LegacyError, OSError) as e:
+            state.bus.log(f"⚠ Không nhập tự động được bản cũ: {e}")
+
+    # 3. Tự cập nhật index khi khởi động cùng Windows
+    if autostarted and cfg.get_startup("auto_index_on_start") and cfg.image_roots:
+        for _ in range(60):
+            if ctrl._quitting.is_set():
+                return
+            time.sleep(1.0)
+        ctrl.trigger_index()
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    paths.fix_console_encoding()
+    paths.setup_runtime_env()
+    argv = list(sys.argv[1:] if argv is None else argv)
+    auto = autostart.is_autostart_launch(argv)
+    force_browser = "--browser" in argv
+    force_edge = "--app-mode" in argv
+
+    inst = SingleInstance()
+    if not inst.acquire():
+        if not auto:
+            inst.signal_existing()
+        return 0
+
+    _enable_dpi_awareness()
+    cfg = Config()
+    port = find_free_port(cfg.port)
+    if port is None:
+        port = find_free_port(18000, span=200) or 18760
+
+    ctrl = DesktopController(cfg)
+    tray = TrayController(
+        on_show=ctrl.show_window,
+        on_index=ctrl.trigger_index,
+        on_quit=ctrl.quit_app,
+    )
+    ctrl.tray = tray
+
+    app = create_app(
+        cfg=cfg,
+        window_controller=ctrl,
+        standalone=False,
+        on_notify=tray.notify if tray.available else None,
+    )
+    ctrl.app_state = app.state.app_state
+    server, _srv_thread = start_uvicorn_background(app, port)
+    ctrl.server = server
+    ctrl.url = f"http://127.0.0.1:{port}"
+
+    inst.listen(ctrl.show_window)
+    threading.Thread(target=_startup_background, args=(ctrl, auto), daemon=True).start()
+
+    start_hidden = auto and cfg.get_startup("start_minimized") and tray.available
+
+    try:
+        if not force_browser and not force_edge:
+            try:
+                import webview
+
+                win = webview.create_window(
+                    f"{APP_DISPLAY_NAME} {__version__}",
+                    ctrl.url,
+                    width=1360,
+                    height=860,
+                    min_size=(960, 620),
+                    hidden=start_hidden,
+                    confirm_close=False,
+                )
+                ctrl.window = win
+
+                def on_closing():
+                    if ctrl._quitting.is_set():
+                        return True
+                    if cfg.get_startup("minimize_to_tray") and tray.available:
+                        try:
+                            win.hide()
+                        except Exception:
+                            pass
+                        if not ctrl._tray_hinted:
+                            ctrl._tray_hinted = True
+                            tray.notify("Yet Another Image Finder vẫn chạy dưới khay hệ thống. Chuột phải để thoát.")
+                        return False
+                    ctrl.quit_app()
+                    return True
+
+                win.events.closing += on_closing
+                ico = paths.bundle_dir() / "assets" / "icon.ico"
+                start_kw = {"icon": str(ico)} if (os.name != "nt" and ico.exists()) else {}
+                webview.start(**start_kw)
+                ctrl.quit_app()
+                return 0
+            except Exception as e:
+                ctrl.window = None
+                ctrl.app_state.bus.log(f"Không dùng được WebView2 native ({e}), chuyển sang chế độ App Mode.")
+
+        edge_exe = None if force_browser else _find_edge_or_chrome()
+        if edge_exe:
+            ctrl._edge_exe = edge_exe
+            if not start_hidden:
+                ctrl._launch_edge_window()
+            while not ctrl._quitting.is_set():
+                if ctrl._edge_proc is not None and ctrl._edge_proc.poll() is not None:
+                    if not (cfg.get_startup("minimize_to_tray") and tray.available):
+                        break
+                    ctrl._edge_proc = None
+                time.sleep(0.5)
+            ctrl.quit_app()
+            return 0
+
+        if not start_hidden:
+            webbrowser.open(ctrl.url)
+        while not ctrl._quitting.is_set():
+            time.sleep(0.5)
+        ctrl.quit_app()
+        return 0
+    finally:
+        inst.release()

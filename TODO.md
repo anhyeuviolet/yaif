@@ -140,37 +140,21 @@ thư mục Drive, app tự liệt kê và đọc ảnh qua API. Vẫn chạy b�
 **Cách làm:** phiên sau **research trước, chưa viết code**. Ghi kết quả research vào mục
 này rồi mới làm.
 
-### 4a. Research (làm trước)
-- [ ] OAuth cho app desktop: luồng *installed app* (loopback `127.0.0.1` + PKCE). Client ID
-      / secret nhúng trong exe có ổn không (Google coi secret của app desktop là không bí
-      mật). Thư viện: `google-auth-oauthlib` hay tự viết cho nhẹ bản đóng gói.
-- [ ] Phạm vi quyền (scope): `drive.readonly` là scope *restricted* → app công khai cần
-      Google xác minh + đánh giá bảo mật. So sánh với `drive.file` (chỉ file app mở qua
-      Picker — có dùng được để index cả thư mục không?). Chế độ *Testing* (tối đa 100
-      user, token hết hạn sau 7 ngày) có đủ dùng nội bộ không. Phương án cho user tự tạo
-      OAuth client riêng.
-- [ ] Liệt kê file: `files.list` lọc `mimeType contains 'image/'`, duyệt cây thư mục hay
-      truy vấn phẳng; Shared drives (`supportsAllDrives`, `includeItemsFromAllDrives`);
-      file được chia sẻ với tôi; shortcut.
-- [ ] Cập nhật tăng dần: `changes.getStartPageToken` / `changes.list` thay vì quét lại;
-      dùng `md5Checksum`, `modifiedTime`, `id` làm khoá nhận diện file (thay hash nội dung?).
-- [ ] Tiết kiệm băng thông: `thumbnailLink` (cỡ `=s512`?) có đủ cho CLIP 224px và YOLO
-      không, hay phải tải bản gốc. Thumbnail có hết hạn / cần token không. Đo chất lượng
-      tìm kiếm thumbnail so với ảnh gốc.
-- [ ] Giới hạn API (quota / user / 100 giây), xử lý lỗi 403 `rateLimitExceeded`, 429,
-      backoff; số luồng tải song song hợp lý.
-- [ ] Lưu token: refresh token vào Windows Credential Manager (`CredWriteW`, đã có trong
-      `imagefinder/netdrive.py`), giới hạn kích thước blob 2560 byte.
-- [ ] Hiển thị kết quả: trang Gradio cần ảnh xem trước — dùng cache thumbnail trên đĩa
-      (`%LOCALAPPDATA%\ImageFinder\cache`) hay tải theo yêu cầu; mở ảnh gốc = mở
-      `webViewLink` trong trình duyệt.
-- [ ] Kích thước exe tăng thêm bao nhiêu khi thêm thư viện Google.
+### 4a. Research (đã hoàn tất)
+- [x] OAuth cho app desktop: luồng *installed app* (loopback `127.0.0.1:0` + PKCE S256). Dùng thẳng `httpx` + `http.server` có sẵn — không thêm SDK Google nặng.
+- [x] Phạm vi quyền (scope): `drive.readonly openid email`; hỗ trợ user tự cấu hình Client ID / Secret hoặc nhập `client_secret_*.json` từ Google Cloud Console.
+- [x] Liệt kê file: duyệt cây thư mục qua `files.list` (`mimeType contains 'image/'`), hỗ trợ Shared drives (`supportsAllDrives`, `includeItemsFromAllDrives`) và `sharedWithMe`.
+- [x] Cập nhật tăng dần: `changes.getStartPageToken` / `changes.list` lưu trong `<index>/gdrive_state.json`, kết hợp `modifiedTime` và `id`.
+- [x] Tiết kiệm băng thông: ưu tiên `thumbnailLink` (`=s1024`, tuỳ chỉnh 512/1024/1600) và fallback `alt=media`.
+- [x] Giới hạn API: xử lý 429, 403 `rateLimitExceeded`, 5xx kèm `Retry-After` + backoff; giới hạn luồng `gdrive_workers`.
+- [x] Lưu token: mã hoá DPAPI của user Windows (`CryptProtectData`) trong `%LOCALAPPDATA%\ImageFinder\gdrive_tokens\` (không giới hạn 2560 byte như Credential Manager).
+- [x] Hiển thị kết quả: cache thumbnail WebP (`%LOCALAPPDATA%\ImageFinder\cache\thumbs`), mở ảnh gốc bằng `webViewLink` trong trình duyệt.
 
-### 4b. Làm (sau khi research xong)
-- [ ] Kiểu nguồn ảnh mới trong index (ví dụ `gdrive://<fileId>`), không phá index hiện có.
-- [ ] Giao diện: nút **"Kết nối Google Drive…"**, đăng nhập, chọn thư mục, ngắt kết nối.
-- [ ] Indexer đọc ảnh qua API; mất mạng / token hết hạn thì không prune (giống ổ mạng rớt).
-- [ ] Test với API giả lập; kiểm thử thật với một tài khoản Google.
+### 4b. Làm (đã hoàn tất)
+- [x] Kiểu nguồn ảnh mới trong index (`gdrive://<account>/<fileId>`), cập nhật `drives.py`, `doctor.py`, `indexer.py`, `search_app.py`.
+- [x] Giao diện: mục **Google Drive API** trong tab *Thư viện & Nguồn* (cấu hình Client JSON, đăng nhập, duyệt cây thư mục Drive / Shared Drives, ngắt kết nối).
+- [x] Indexer đọc ảnh qua API; mất mạng / token hết hạn thì không prune.
+- [x] Test với API giả lập (`tests/test_gdrive.py`). Còn lại: kiểm thử thật với một tài khoản Google của user.
 
 **Tiêu chí xong:** máy không cài Google Drive for desktop → đăng nhập Google trong app →
 chọn thư mục → index → tìm được ảnh, xem trước và mở được ảnh gốc; khởi động lại máy vẫn

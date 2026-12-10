@@ -1,151 +1,240 @@
-# Image Finder
+<div align="center">
 
-Tìm ảnh theo nội dung (CLIP + FAISS), theo vật thể (YOLOv8) và theo mô tả chữ. Giao diện
-launcher (Tkinter) + trang tìm kiếm trên trình duyệt (Gradio, chỉ chạy trong máy).
+<img src="assets/icon.png" alt="Yet Another Image Finder Logo" width="96" />
 
-**Chạy được với tài khoản Windows thường (không có quyền Administrator)** trên Windows 10/11.
+# Yet Another Image Finder
 
-## Cài đặt cho người dùng (khuyên dùng)
+**Tìm ảnh bằng ngữ nghĩa, vật thể và tiếng Việt — ngay trên máy, NAS SMB và Google Drive.**  
+*Desktop App hiện đại · Chạy hoàn toàn với tài khoản Windows thường (Zero-Admin) · Nhanh, riêng tư, bền bỉ.*
 
-1. Tải `ImageFinder-Setup-x.y.z.exe` (từ GitHub Actions → artifact, hoặc Releases).
-2. Chạy file cài đặt — **không hỏi quyền Admin**, cài vào `%LOCALAPPDATA%\Programs\ImageFinder`.
-3. Ở bước *Chọn tác vụ bổ sung* có thể chọn:
-   - **Tự chạy Image Finder khi đăng nhập Windows** (ẩn dưới khay hệ thống),
-   - **Tự bật Web tìm kiếm** để mở trang tìm ảnh tức thì,
-   - **Tự cập nhật index cho ảnh mới** (chạy nền sau khi khởi động 1 phút).
-4. Đã dùng bản portable cũ? Ở trang *Dữ liệu từ bản portable cũ* chọn thư mục bản cũ — lần
-   mở đầu app dùng tiếp index cũ tại chỗ và nhập danh sách thư mục ảnh, cài đặt (cài im lặng:
-   `/LEGACYDIR="D:\ImageFinder"`).
-5. Mở app → *Thêm thư mục…* → *Cập nhật index* → *Mở trang tìm kiếm*.
+[![Version](https://img.shields.io/badge/version-3.0.0-f59e0b?style=for-the-badge)](imagefinder/__init__.py)
+[![Platform](https://img.shields.io/badge/Windows-10%20%2F%2011%20(User--mode)-0284c7?style=for-the-badge&logo=windows)](installer/ImageFinder.iss)
+[![Python](https://img.shields.io/badge/Python-3.11%2B-10b981?style=for-the-badge&logo=python&logoColor=white)](requirements.txt)
+[![AI](https://img.shields.io/badge/CLIP%20%C2%B7%20SigLIP%202%20%C2%B7%20YOLOv8%20%C2%B7%20FAISS-8b5cf6?style=for-the-badge)](imagefinder/models.py)
 
-### Kế thừa bản portable cũ
+</div>
 
-Trong app: *Thư viện ảnh* (hoặc *Bảo trì index*) › **Nhập từ bản cũ…** → chọn thư mục có
-`run_portable.bat` / `imagefinder_config.ini`. Hộp thoại xem trước số ảnh trong index, thư mục
-ảnh, ổ đĩa, cảnh báo nếu index tạo bằng model khác; chọn **Dùng tại chỗ** (cần quyền ghi vào
-thư mục cũ) hoặc **Sao chép** sang `%LOCALAPPDATA%\ImageFinder\index` (kiểm tra dung lượng
-trống, có tiến trình, huỷ được). Sau khi nhập app tự *Kiểm tra nhanh*, đề xuất *Sửa index* và
-*Kiểm tra sâu & sửa* nếu index cũ bị lệch. Lần cập nhật index sau chỉ xử lý ảnh mới.
+---
 
-### Ổ mạng (SMB / NAS) và OneDrive / Google Drive
+> *"Đừng nhớ tên file nữa — hãy tìm bức ảnh hoàng hôn ở Đà Lạt, chiếc hoá đơn tháng trước, hay một vật thể nhỏ nằm góc ảnh trong hàng chục nghìn tấm hình chỉ trong vài mili-giây."*
 
-- **🌐 Thêm ổ mạng…**: nhập `\\nas\photos` (hoặc chọn ổ đã map), tài khoản/mật khẩu tuỳ chọn.
-  Kết nối bằng `WNetAddConnection2W` không gán ký tự ổ; mật khẩu lưu trong **Windows Credential
-  Manager** của user (không nằm trong INI). App tự kết nối lại khi khởi động (kể cả chạy cùng
-  Windows) trước khi bật Web tìm kiếm / tự cập nhật index; lỗi chỉ báo ở khay hệ thống.
-- Thêm thư mục trên ổ map (`Z:\...`) được tự đổi sang đường dẫn UNC gốc; nếu index đã có ảnh
-  theo `Z:` app đề nghị đổi đường dẫn trong index (`doctor remap`) thay vì index lại.
-- Mất kết nối giữa chừng khi index: phần đã làm được lưu, ảnh còn lại trên share đó để lần sau
-  (không bị coi là đã xoá). Số luồng đọc ảnh / share: `[SCAN] network_workers` (mặc định 4).
-- **☁ OneDrive / Google Drive ▾**: tự dò thư mục OneDrive (cá nhân + công ty), Google Drive for
-  desktop, Dropbox. File *chỉ có trên mây* (Files On-Demand) mặc định **được bỏ qua** — không bị
-  tải về máy, không bị gỡ khỏi index; bật *Cài đặt nâng cao › Cho phép tải về các file chỉ có
-  trên mây* nếu muốn index cả chúng.
+**Yet Another Image Finder (v3.0.0)** thay thế hoàn toàn giao diện Tkinter + Gradio tách rời cũ bằng một **Desktop App Studio thống nhất** (FastAPI + WebView2 / Edge App Mode + System Tray), bổ sung **tìm kiếm tiếng Việt** (SigLIP 2 / XLM-RoBERTa), **khoanh vùng vật thể trực tiếp trên ảnh mẫu**, **cache thumbnail WebP**, và **kết nối trực tiếp Google Drive API** không cần cài client đồng bộ.
 
-Bản cài đã đóng gói sẵn Python, thư viện, model CLIP và YOLO (máy đích không cần Internet,
-không cần cài Python hay VC++ Redistributable).
+---
 
-Có thể bật/tắt khởi động cùng Windows bất cứ lúc nào trong tab **Khởi động cùng Windows**
-của app. Nếu từng tắt trong *Task Manager › Startup apps*, app sẽ báo và bật lại được.
+## Tính năng nổi bật
 
-Gỡ cài đặt: *Settings › Apps* (không cần Admin). Trình gỡ hỏi có xoá luôn dữ liệu index không.
+<table>
+<tr>
+<td width="50%" valign="top">
 
-### Vì sao chạy được không cần Admin
+### Desktop Studio gọn & mượt
+- **1 cửa sổ duy nhất**: chạy trên `pywebview` (WebView2 native) hoặc tự fallback sang Edge/Chrome `--app=`, không mở tab trình duyệt rườm rà.
+- **Khay hệ thống & Autostart**: thu nhỏ xuống System Tray (`pystray`), tự khởi động cùng Windows qua `HKCU` không cần quyền Admin.
+- **Darkroom / Light Theme**: giao diện studio tối ưu cho xem ảnh, hỗ trợ phím tắt Lightbox (`←` `→` `Esc`), dán ảnh `Ctrl+V` hoặc kéo thả mọi nơi.
+- **Tiến độ real-time**: thanh trạng thái SSE nổi hiển thị tốc độ (`ảnh/s`), ETA và log trực tiếp kể cả khi đang tìm kiếm.
 
-| Thành phần | Vị trí / cơ chế | Cần Admin? |
+</td>
+<td width="50%" valign="top">
+
+### Tìm kiếm đa phương thức thông minh
+- **Chữ · Ảnh · Kết hợp Ảnh + Chữ**: tuỳ chỉnh thanh trượt trọng số Ảnh ↔ Chữ và **Negative Prompt** để loại trừ nội dung không mong muốn.
+- **Hỗ trợ tiếng Việt tự nhiên**: chọn preset **Google SigLIP 2** hoặc **Multilingual CLIP XLM-R** ngay trong cài đặt (vẫn giữ tương thích 100% index `ViT-B-32` cũ).
+- **Khoanh vùng & chọn vật thể tương tác**: YOLOv8 tự phát hiện các vật thể trên ảnh mẫu để bạn click chọn, hoặc kéo chuột **crop vùng bất kỳ** trên canvas.
+- **Bộ lọc thực chiến**: lọc theo nguồn (Local / SMB / Google Drive), thư mục con, nhãn YOLO, ngưỡng độ khớp (`%`), khử ảnh gần trùng (`pHash`).
+
+</td>
+</tr>
+<tr>
+<td width="50%" valign="top">
+
+### Đa nguồn dữ liệu (Local · NAS · Cloud)
+- **Ổ cục bộ & Đường dẫn dài**: hỗ trợ chuẩn `\\?\` cho đường dẫn `> 260` ký tự và tự xoay ảnh đúng chuẩn EXIF.
+- **NAS / Ổ mạng SMB**: kết nối UNC `\\server\share` qua `WNetAddConnection2W` không cần gán ký tự ổ, lưu mật khẩu an toàn trong **Windows Credential Manager**, tự kết nối lại khi khởi động, mất mạng giữa chừng tự lưu phần đã index.
+- **Cloud đồng bộ sẵn**: tự dò thư mục OneDrive, Google Drive for desktop, Dropbox; mặc định bỏ qua file *chỉ-trên-mây* (Files On-Demand) để không kéo hàng trăm GB về máy.
+- **Google Drive API trực tiếp**: đăng nhập OAuth 2.0 PKCE, mã hoá token DPAPI, duyệt My Drive / Shared with me / Shared Drives, tải `thumbnailLink` nhẹ băng thông & đồng bộ tăng dần qua `changes.list`.
+
+</td>
+<td width="50%" valign="top">
+
+### Lõi index bền bỉ & Doctor tự sửa
+- **Atomic Commit + Crash-safe**: vector FAISS và metadata JSONL ghi theo giao thức journal `rewrite.pending` + `fsync`, tắt ngang/mất điện không hỏng index.
+- **`IndexLock` chống xung đột**: khoá file non-blocking ngăn 2 tiến trình ghi đè index cùng lúc.
+- **Cache thumbnail WebP LRU**: lưu đệm ảnh thu nhỏ trên đĩa (mặc định tối đa 300 MB) giúp duyệt lại ảnh trên NAS và Google Drive tức thì.
+- **Bộ công cụ `doctor`**: `check`, `repair`, `verify --fix` (kiểm tra lệch nội dung), `remap` (đổi `Z:\` sang `\\nas\share` không phải index lại), `import` (kế thừa bản portable cũ).
+
+</td>
+</tr>
+</table>
+
+---
+
+## Kiến trúc tổng quan
+
+```mermaid
+flowchart LR
+    UI["Desktop Studio UI (HTML/CSS/JS)"] <-->|REST + SSE| API["FastAPI Backend (127.0.0.1)"]
+    Shell["Desktop Shell (WebView2 / Edge App Mode + Tray)"] --> UI
+    API --> Search["SearchEngine (CLIP / SigLIP 2 + YOLO + FAISS)"]
+    API --> Cache["ThumbCache (WebP LRU)"]
+    API -->|Spawn + @@Events| Worker["Worker Subprocess (indexer / doctor)"]
+    Worker --> Store["VectorStore (FAISS + JSONL + IndexLock)"]
+    Worker --> Sources["Local Disk · SMB/NAS · OneDrive · Google Drive API"]
+    Search --> Store
+```
+
+---
+
+## Các Model AI hỗ trợ
+
+Chọn trực tiếp trong tab **Cài đặt & Model** của ứng dụng:
+
+| Preset | Model / Pretrained | Ngôn ngữ | Dim | Ghi chú |
+|---|---|---|---:|---|
+| **CLIP ViT-B/32** *(Mặc định)* | `ViT-B-32` / `laion2b_s34b_b79k` | Tiếng Anh | 512 | Nhanh, nhẹ, tương thích 100% index v1/v2 cũ |
+| **CLIP ViT-B/16** | `ViT-B-16` / `laion2b_s34b_b88k` | Tiếng Anh | 512 | Chi tiết tốt hơn ViT-B/32 |
+| **Google SigLIP 2 B/32** | `ViT-B-32-SigLIP2-256` / `webli` | **Tiếng Việt** + Đa ngôn ngữ | 768 | Khuyên dùng nếu tìm bằng tiếng Việt |
+| **Google SigLIP 2 B/16** | `ViT-B-16-SigLIP2-256` / `webli` | **Tiếng Việt** + Đa ngôn ngữ | 768 | Chính xác rất cao cho tiếng Việt & Anh |
+| **Multilingual CLIP XLM-R** | `xlm-roberta-base-ViT-B-32` / `laion5b_s13b_b90k` | **Tiếng Việt** + 100+ ngôn ngữ | 512 | Nền tảng XLM-RoBERTa |
+
+> [!NOTE]
+> Đổi sang model khác (ví dụ từ `ViT-B-32` sang `SigLIP 2`) yêu cầu chọn thư mục index mới hoặc tạo lại index vì số chiều / không gian vector khác nhau.
+
+---
+
+## Cài đặt & Sử dụng nhanh
+
+### Cách 1: Dùng bản cài đặt Windows (Khuyên dùng)
+1. Tải `ImageFinder-Setup-x.y.z.exe` từ trang **Releases** (hoặc artifact của GitHub Actions).
+2. Chạy cài đặt — **không hỏi quyền Admin**, cài vào `%LOCALAPPDATA%\Programs\ImageFinder`.
+   - Bản cài đã đóng gói sẵn Python, thư viện, model CLIP mặc định và YOLOv8s — chạy offline ngay lập tức.
+   - Ở trang *Dữ liệu từ bản portable cũ*, bạn có thể chọn thư mục bản cũ để kế thừa index và cài đặt (hỗ trợ cài im lặng với `/LEGACYDIR="D:\ImageFinder"`).
+3. Mở **Yet Another Image Finder** → tab **Thư viện & Nguồn** → thêm thư mục / NAS / Google Drive → **Cập nhật index** → chuyển sang **Tìm kiếm**.
+
+### Cách 2: Chạy từ Source (Portable / Dev)
+Yêu cầu **Python 3.11+** (cài chế độ *Install for me only* là đủ, không cần Admin):
+
+- **Mở nhanh không hiện console:** chạy đúp `0.launcher.vbs`
+- **Tạo `.venv`, cài thư viện & mở app:** chạy `run_portable.bat`
+
+Khi chạy từ source, file cấu hình `imagefinder_config.ini` và `index/` nằm ngay trong thư mục repo để giữ tương thích hoàn toàn với bản portable cũ.
+
+#### Tăng tốc GPU (NVIDIA CUDA)
+```bat
+.venv\Scripts\python.exe -m pip install --force-reinstall --index-url https://download.pytorch.org/whl/cu121 torch torchvision
+```
+Sau đó vào **Cài đặt & Model › Thiết bị** chọn `auto` hoặc `cuda`.
+
+---
+
+## Kết nối Google Drive API & Ổ mạng
+
+### Google Drive API (trực tiếp, không cần Drive for desktop)
+1. Trong Google Cloud Console, bật **Google Drive API** và tạo **OAuth 2.0 Client ID** loại **Desktop app**, tải file `client_secret_*.json`.
+2. Trong app: **Thư viện & Nguồn › 🔗 Google Drive API** → bấm **📄 Nhập client_secret.json** → **🔑 Đăng nhập Google mới**.
+3. Duyệt **My Drive**, **Shared with me**, hoặc **Shared Drives** → chọn thư mục ảnh → **Thêm thư mục đang mở vào thư viện**.
+
+> [!TIP]
+> Token được mã hoá bằng **Windows DPAPI** (`CryptProtectData`) theo tài khoản Windows của bạn. Nếu mất mạng hoặc token hết hạn lúc index, app tự giữ nguyên dữ liệu cũ (không xoá nhầm ảnh Drive khỏi index).
+
+### Ổ mạng NAS / SMB
+- Dùng **🌐 Ổ mạng SMB…** để nhập `\\nas\photos` (hoặc chọn từ ổ đã map `Z:`).
+- Mật khẩu lưu vào **Windows Credential Manager**, không nằm trong file INI. Có nút **Ngắt & xoá mật khẩu** ngay trong hộp thoại khi cần đổi tài khoản.
+- Nếu trước đây bạn từng index qua ổ map `Z:\`, app tự nhận diện và đề nghị **Remap** sang `\\server\share` để không phải index lại.
+
+---
+
+## Công cụ dòng lệnh (CLI)
+
+Chạy bằng `.venv\Scripts\python.exe -m imagefinder <lệnh>` (hoặc `ImageFinderWorker.exe <lệnh>` với bản cài đặt):
+
+```bat
+python -m imagefinder                                  # Mở Desktop App
+python -m imagefinder index  --root D:\Anh --out index --mode both
+python -m imagefinder search --index index --port 7860 --open-browser
+python -m imagefinder doctor check  --index index
+python -m imagefinder doctor repair --index index [--prune-missing]
+python -m imagefinder doctor verify --index index [--fix] [--device cpu]
+python -m imagefinder doctor import --from D:\ImageFinder_cu [--copy] [--index <đích>]
+python -m imagefinder doctor remap  --index index --from Z:\ --to \\nas\photos
+```
+
+---
+
+## Vì sao chạy được hoàn toàn không cần Admin?
+
+| Thành phần | Cơ chế / Vị trí | Cần Admin? |
 |---|---|---|
-| Chương trình | `%LOCALAPPDATA%\Programs\ImageFinder` (Inno Setup `PrivilegesRequired=lowest`) | Không |
-| Cấu hình, index, model tải thêm, log, file tạm | `%LOCALAPPDATA%\ImageFinder` | Không |
-| Khởi động cùng Windows | `HKCU\...\CurrentVersion\Run` (dự phòng: shortcut trong thư mục Startup của user) | Không |
-| Web tìm kiếm | chỉ lắng nghe `127.0.0.1` → không bật hộp thoại Firewall | Không |
-| VC++ runtime | DLL đặt cạnh exe (app-local) | Không |
-| Chỉ 1 phiên chạy | mutex `Local\` + socket 127.0.0.1 | Không |
-| Dừng tiến trình | chỉ tiến trình con của chính app (`taskkill /PID`) | Không |
+| Chương trình | `%LOCALAPPDATA%\Programs\ImageFinder` (`PrivilegesRequired=lowest`) | Không |
+| Dữ liệu, index, cache, token DPAPI | `%LOCALAPPDATA%\ImageFinder` | Không |
+| Khởi động cùng Windows | `HKCU\...\CurrentVersion\Run` (dự phòng: Startup folder của user) | Không |
+| Backend nội bộ | Chỉ lắng nghe `127.0.0.1` (không kích hoạt Firewall) | Không |
+| Mật khẩu NAS & Token Google | Windows Credential Manager (`CredWriteW`) & DPAPI (`CryptProtectData`) | Không |
+| Chỉ 1 phiên chạy | Mutex `Local\` + socket loopback `127.0.0.1` | Không |
+| Đường dẫn dài > 260 ký tự | Tiền tố Win32 `\\?\` (không cần sửa Registry HKLM) | Không |
 
-App không bao giờ ghi vào thư mục cài đặt, không `pip install` lúc chạy, không tạo venv,
-và đặt `YOLO_CONFIG_DIR`, `GRADIO_TEMP_DIR`, `HF_HOME`, `TORCH_HOME` về thư mục dữ liệu của user.
+---
 
-Lưu ý: nếu công ty dùng AppLocker/SRP chặn chạy exe trong `%LOCALAPPDATA%`, hãy nhờ IT cho phép
-thư mục cài đặt hoặc dùng bản portable đặt ở thư mục được phép.
+## Cấu trúc mã nguồn & Định dạng Index
 
-## Chạy từ source (portable / dev)
-
-Cần Python 3.11+ (cài bản *Install for me only* là đủ, không cần Admin).
-
-- `0.launcher.vbs` — chạy không hiện console (lần đầu sẽ hiện console để cài thư viện).
-- `run_portable.bat` — tạo `.venv`, cài torch CPU + `requirements.txt` (chỉ khi thay đổi), mở app.
-
-Ở chế độ này cấu hình và index nằm ngay trong thư mục repo (giữ tương thích bản portable cũ:
-`imagefinder_config.ini`, `index/`, `yolov8s.pt` cạnh app vẫn được dùng).
-
-Dòng lệnh (chạy từ thư mục repo):
-
-```bat
-.venv\Scripts\python -m imagefinder index  --root D:\Anh --out index --mode both
-.venv\Scripts\python -m imagefinder search --index index --port 7860
-.venv\Scripts\python -m imagefinder doctor check  --index index
-.venv\Scripts\python -m imagefinder doctor repair --index index [--prune-missing]
-.venv\Scripts\python -m imagefinder doctor import --from D:\ImageFinder_cu [--copy] [--index <đích>]
-.venv\Scripts\python -m imagefinder doctor remap  --index index --from Z:\ --to \\nas\photos
-.venv\Scripts\python -m imagefinder doctor verify --index index --fix
-```
-
-### GPU (CUDA)
-
-```bat
-.venv\Scripts\python -m pip install --force-reinstall --index-url https://download.pytorch.org/whl/cu121 torch torchvision
-```
-
-rồi chọn `auto`/`cuda` trong *Cài đặt nâng cao*. Nếu không có GPU, app tự quay về CPU.
-
-## Build bản cài
-
-- Tự động: GitHub Actions `.github/workflows/build-windows.yml` (build PyInstaller, đóng gói
-  model, chạy thử exe đã đóng gói, build Inno Setup, cài/gỡ thử ở chế độ per-user).
-- Thủ công trên Windows: `build_installer.bat` (cần Python 3.11 và Inno Setup 6.5+, đều cài
-  được không cần Admin).
-
-## Cấu trúc
-
-```
-ImageFinder.pyw            điểm vào (GUI) — cũng là entry của PyInstaller
+```text
+ImageFinder.pyw              Điểm vào GUI Desktop App (cũng là entry PyInstaller)
 imagefinder/
-  launcher.py              giao diện launcher (tab Thư viện / Tìm kiếm / Khởi động / Cài đặt / Bảo trì)
-  indexer.py               quét ảnh & tạo index (global + vật thể trong 1 lượt)
-  search_app.py            web tìm kiếm (Gradio)
-  index_store.py           lưu FAISS + JSONL an toàn khi crash, tự sửa lệch
-  doctor.py                kiểm tra / sửa / kiểm tra sâu index
-  models.py                nạp CLIP / YOLO, chọn thiết bị, tìm trọng số
-  imaging.py               đọc ảnh (xoay EXIF, giải mã JPEG nhanh)
-  drives.py                chuẩn hoá ổ đĩa / share mạng
-  netdrive.py              kết nối share SMB, Credential Manager, ổ map -> UNC
-  clouddrives.py           dò OneDrive / Google Drive / Dropbox, nhận diện file chỉ-trên-mây
-  legacy.py                nhập cài đặt + index từ bản portable cũ
-  config.py                cấu hình INI
-  paths.py                 thư mục chương trình / dữ liệu (per-user hoặc portable)
-  autostart.py             khởi động cùng Windows (HKCU)
-  winutil.py               tiến trình ẩn, 1 phiên chạy, cổng trống
-packaging/                 PyInstaller spec, script build, tải model
-installer/                 Inno Setup script + tiếng Việt
-tests/                     pytest (không cần torch)
+  desktop.py                 Vỏ Desktop App (pywebview / Edge App Mode + pystray)
+  server.py                  Backend FastAPI (REST + SSE real-time + dialogs)
+  web/                       Giao diện Studio offline (index.html, app.css, app.js)
+  search_app.py              Lõi tìm kiếm CLIP/SigLIP + FAISS + YOLO + crop/filter
+  indexer.py                 Quét ảnh (Local/SMB/Cloud/Google Drive) & tạo index
+  gdrive.py                  Google Drive API v3 (OAuth PKCE, DPAPI, changes.list)
+  thumbs.py                  Cache thumbnail WebP LRU trên đĩa
+  index_store.py             FAISS + JSONL atomic commit, journal & IndexLock
+  doctor.py                  Kiểm tra / sửa / verify / import / remap index
+  models.py                  Nạp CLIP / SigLIP 2 / XLM-R / YOLO, tối ưu prompt
+  imaging.py                 Đọc ảnh an toàn (EXIF transpose, JPEG draft, long_path)
+  drives.py                  Chuẩn hoá ổ đĩa / SMB / gdrive://
+  netdrive.py                Kết nối SMB (WNetAddConnection2W) & Credential Manager
+  clouddrives.py             Dò OneDrive / Google Drive / Dropbox & nhận diện placeholder
+  legacy.py                  Kế thừa cài đặt & index từ bản portable cũ
+  config.py                  Cấu hình INI
+  paths.py                   Quản lý thư mục chương trình / dữ liệu (per-user & portable)
+  autostart.py               Khởi động cùng Windows (HKCU)
+  winutil.py                 Quản lý tiến trình con, SingleInstance, cổng trống
+packaging/                   PyInstaller spec, script tải model
+installer/                   Inno Setup script (Tiếng Việt + Tiếng Anh)
+tests/                       Bộ kiểm thử pytest (50+ test cases, không cần torch)
 ```
 
-## Định dạng index
+<details>
+<summary>Chi tiết định dạng lưu trữ Index trên đĩa</summary>
 
-```
-index/global/index.faiss     IndexFlatIP (vector CLIP đã chuẩn hoá)
-index/global/paths.jsonl     {"path","drive","phash","mtime","size"} — dòng i ↔ vector i
-index/objects/index.faiss
-index/objects/objects.jsonl  {"path","box","label","conf","drive","mtime","size"}
-index/objects/processed.jsonl  ảnh đã chạy YOLO (kể cả ảnh không có vật thể)
-index/*/meta.json            phiên bản, model, số lượng
+```text
+index/global/index.faiss       IndexFlatIP (vector CLIP/SigLIP đã chuẩn hoá L2)
+index/global/paths.jsonl       {"path","drive","phash","mtime","size",...} — dòng i ↔ vector i
+index/objects/index.faiss      IndexFlatIP cho từng vật thể YOLO đã crop
+index/objects/objects.jsonl    {"path","box","wh","label","conf","drive","mtime","size",...}
+index/objects/processed.jsonl  Ảnh đã chạy YOLO (tránh quét lại ảnh không có vật thể)
+index/*/meta.json              Phiên bản định dạng, model, pretrained, số lượng, dim
+index/gdrive_state.json        page_token & snapshot phục vụ đồng bộ tăng dần Drive
 ```
 
-Index của bản cũ được đọc trực tiếp và tự chuyển đổi (gộp `index_chunk_*.faiss` còn sót,
-gộp `hashes.jsonl` vào `paths.jsonl`, cắt phần lệch) ở lần cập nhật đầu tiên. Nếu index cũ
-từng bị lệch nội dung (ảnh mới tìm không ra), dùng *Bảo trì index › Kiểm tra sâu & sửa*.
+</details>
+
+---
+
+## Kiểm thử & Build bản cài
+
+```bat
+:: Chạy bộ test tự động (không cần torch/GPU)
+python -m pytest -q tests
+
+:: Build bộ cài Windows thủ công (cần Python 3.11+ và Inno Setup 6.5+)
+build_installer.bat
+```
+
+GitHub Actions (`.github/workflows/build-windows.yml`) tự động chạy `pytest`, đóng gói PyInstaller, tải model, chạy smoke test `ImageFinderWorker.exe` (xác minh app không ghi vào thư mục cài đặt), build `ImageFinder-Setup-*.exe` và thử cài/gỡ per-user.
+
+---
 
 ## Việc tiếp theo
 
-Xem [TODO.md](TODO.md): kiểm thử trên máy Windows thật bằng tài khoản User thường, đo chất
-lượng tìm kiếm với model thật, (tuỳ chọn) index trực tiếp qua API Microsoft Graph / Google Drive.
+Xem [TODO.md](TODO.md) để theo dõi danh sách kiểm thử thực tế trên Windows User thường và kế hoạch tích hợp trực tiếp **OneDrive (Microsoft Graph)** dùng chung kiến trúc cloud source.

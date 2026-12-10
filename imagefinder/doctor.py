@@ -31,8 +31,8 @@ from pathlib import Path
 from typing import List, Optional
 
 from . import paths
-from .drives import canonical_drive
-from .imaging import path_key
+from .drives import canonical_drive, is_gdrive_path
+from .imaging import long_path, path_key
 
 SUBDIRS = (("global", "paths.jsonl", "global"), ("objects", "objects.jsonl", "objects"))
 DATA_FILES = ("index.faiss", "paths.jsonl", "hashes.jsonl", "objects.jsonl", "processed.jsonl", "meta.json")
@@ -103,43 +103,46 @@ def backup(index_root: Path) -> Optional[Path]:
 
 
 def repair(index_root: Path, prune_missing: bool = False) -> None:
-    from .index_store import VectorStore, valid
+    from .index_store import IndexLock, VectorStore, valid
 
-    backup(index_root)
-    for sub, meta_name, mode in SUBDIRS:
-        folder = index_root / sub
-        if not folder.exists():
-            continue
-        store = VectorStore(folder, meta_name, mode, _log).open(writable=True)
-        seen = set()
-        drop = []
-        changed_drive = 0
-        for i, r in enumerate(store.records):
-            if not valid(r) or (mode == "objects" and (not isinstance(r.get("box"), list) or len(r["box"]) != 4)):
-                drop.append(i)
+    with IndexLock(index_root):
+        backup(index_root)
+        for sub, meta_name, mode in SUBDIRS:
+            folder = index_root / sub
+            if not folder.exists():
                 continue
-            key = (path_key(r["path"]), tuple(r.get("box") or ()))
-            if key in seen:
-                drop.append(i)
-                continue
-            seen.add(key)
-            if prune_missing and not os.path.exists(r["path"]) and os.path.isdir(canonical_drive(r["path"]) + os.sep):
-                drop.append(i)
-                continue
-            d = canonical_drive(r["path"])
-            if r.get("drive") != d:
-                r["drive"] = d
-                changed_drive += 1
-        if drop:
-            store.remove_ids(drop)
-            _log(f"[{sub}] đã gỡ {len(drop)} bản ghi hỏng/trùng/không tồn tại")
-        elif changed_drive or store.repaired:
-            store._rewrite_all()
-        else:
-            store.ensure_rewritten()
-        if changed_drive:
-            _log(f"[{sub}] đã chuẩn hoá drive cho {changed_drive} bản ghi")
-        _log(f"[{sub}] còn {store.count} bản ghi — nhất quán.")
+            store = VectorStore(folder, meta_name, mode, _log).open(writable=True)
+            seen = set()
+            drop = []
+            changed_drive = 0
+            for i, r in enumerate(store.records):
+                if not valid(r) or (mode == "objects" and (not isinstance(r.get("box"), list) or len(r["box"]) != 4)):
+                    drop.append(i)
+                    continue
+                key = (path_key(r["path"]), tuple(r.get("box") or ()))
+                if key in seen:
+                    drop.append(i)
+                    continue
+                seen.add(key)
+                if prune_missing and not is_gdrive_path(r["path"]):
+                    drv = canonical_drive(r["path"])
+                    if not os.path.exists(long_path(r["path"])) and os.path.isdir(drv + os.sep):
+                        drop.append(i)
+                        continue
+                d = canonical_drive(r["path"])
+                if r.get("drive") != d:
+                    r["drive"] = d
+                    changed_drive += 1
+            if drop:
+                store.remove_ids(drop)
+                _log(f"[{sub}] đã gỡ {len(drop)} bản ghi hỏng/trùng/không tồn tại")
+            elif changed_drive or store.repaired:
+                store._rewrite_all()
+            else:
+                store.ensure_rewritten()
+            if changed_drive:
+                _log(f"[{sub}] đã chuẩn hoá drive cho {changed_drive} bản ghi")
+            _log(f"[{sub}] còn {store.count} bản ghi — nhất quán.")
     _log("@@DONE")
 
 
@@ -149,7 +152,7 @@ def _prefix_key(p: str) -> str:
 
 def remap(index_root: Path, old_prefix: str, new_prefix: str) -> int:
     """Đổi tiền tố đường dẫn (không phân biệt hoa thường / kiểu dấu gạch)."""
-    from .index_store import VectorStore, read_jsonl, valid
+    from .index_store import IndexLock, VectorStore, read_jsonl, valid
 
     old_k = _prefix_key(old_prefix)
     new_root = os.path.normpath(new_prefix).rstrip("\\/")
@@ -163,49 +166,50 @@ def remap(index_root: Path, old_prefix: str, new_prefix: str) -> int:
             return os.path.join(new_root, rest) if rest else new_root
         return None
 
-    backup(index_root)  # trước khi mở ghi (mở ghi có thể gộp chunk cũ...)
-    total = 0
-    for sub, meta_name, mode in SUBDIRS:
-        folder = index_root / sub
-        if not folder.exists():
-            continue
-        store = VectorStore(folder, meta_name, mode, _log).open(writable=True)
-        changed = 0
-        for r in store.records:
-            if valid(r):
-                np_ = mapped(r["path"])
-                if np_ is not None:
-                    r["path"], r["drive"] = np_, canonical_drive(np_)
-                    changed += 1
-        extra = None
-        proc_path = folder / "processed.jsonl"
-        if mode == "objects" and proc_path.exists():
-            processed = [r for r in read_jsonl(proc_path, keep_invalid=False) if r and r.get("path")]
-            for r in processed:
-                np_ = mapped(r["path"])
-                if np_ is not None:
-                    r["path"] = np_
-                    changed += 1
-            extra = {"processed.jsonl": list({path_key(r["path"]): r for r in processed}.values())}
-        if not changed:
-            _log(f"[{sub}] không có đường dẫn nào bắt đầu bằng {old_prefix}")
-            continue
-        # Cả đường dẫn cũ và mới cùng có trong index -> giữ bản ghi đầu tiên.
-        seen, drop = set(), []
-        for i, r in enumerate(store.records):
-            if not valid(r):
+    with IndexLock(index_root):
+        backup(index_root)  # trước khi mở ghi (mở ghi có thể gộp chunk cũ...)
+        total = 0
+        for sub, meta_name, mode in SUBDIRS:
+            folder = index_root / sub
+            if not folder.exists():
                 continue
-            key = (path_key(r["path"]), tuple(r.get("box") or ()))
-            if key in seen:
-                drop.append(i)
-            seen.add(key)
-        if drop:
-            store.remove_ids(drop, extra)
-        else:
-            store._rewrite_all(extra)
-        total += changed
-        _log(f"[{sub}] đã đổi {changed} đường dẫn {old_prefix} -> {new_root}"
-             + (f", gỡ {len(drop)} bản ghi trùng" if drop else ""))
+            store = VectorStore(folder, meta_name, mode, _log).open(writable=True)
+            changed = 0
+            for r in store.records:
+                if valid(r):
+                    np_ = mapped(r["path"])
+                    if np_ is not None:
+                        r["path"], r["drive"] = np_, canonical_drive(np_)
+                        changed += 1
+            extra = None
+            proc_path = folder / "processed.jsonl"
+            if mode == "objects" and proc_path.exists():
+                processed = [r for r in read_jsonl(proc_path, keep_invalid=False) if r and r.get("path")]
+                for r in processed:
+                    np_ = mapped(r["path"])
+                    if np_ is not None:
+                        r["path"] = np_
+                        changed += 1
+                extra = {"processed.jsonl": list({path_key(r["path"]): r for r in processed}.values())}
+            if not changed:
+                _log(f"[{sub}] không có đường dẫn nào bắt đầu bằng {old_prefix}")
+                continue
+            # Cả đường dẫn cũ và mới cùng có trong index -> giữ bản ghi đầu tiên.
+            seen, drop = set(), []
+            for i, r in enumerate(store.records):
+                if not valid(r):
+                    continue
+                key = (path_key(r["path"]), tuple(r.get("box") or ()))
+                if key in seen:
+                    drop.append(i)
+                seen.add(key)
+            if drop:
+                store.remove_ids(drop, extra)
+            else:
+                store._rewrite_all(extra)
+            total += changed
+            _log(f"[{sub}] đã đổi {changed} đường dẫn {old_prefix} -> {new_root}"
+                 + (f", gỡ {len(drop)} bản ghi trùng" if drop else ""))
     _log("@@DONE")
     return total
 
@@ -243,92 +247,95 @@ def import_cmd(src: Path, copy: bool, dest: Optional[Path]) -> int:
 def verify(index_root: Path, device: str = "cpu", samples: int = 24, fix: bool = False,
            threshold: float = 0.85) -> None:
     """Phát hiện index lệch nội dung bằng cách embed lại một số ảnh."""
+    from contextlib import nullcontext
     import numpy as np
 
     from .imaging import load_image
-    from .index_store import VectorStore
+    from .index_store import IndexLock, VectorStore
     from .models import ClipEmbedder
 
     embedder = None
     backed_up = False
-    for sub, meta_name, mode in SUBDIRS:
-        folder = index_root / sub
-        if not (folder / "index.faiss").exists():
-            continue
-        store = VectorStore(folder, meta_name, mode, _log).open(writable=fix)
-        n = store.count
-        if not n:
-            continue
-        if embedder is None:
-            m = store.meta.get("model", "ViT-B-32")
-            p = store.meta.get("pretrained", "laion2b_s34b_b79k")
-            embedder = ClipEmbedder(m, p, device, _log)
+    ctx = IndexLock(index_root) if fix else nullcontext()
+    with ctx:
+        for sub, meta_name, mode in SUBDIRS:
+            folder = index_root / sub
+            if not (folder / "index.faiss").exists():
+                continue
+            store = VectorStore(folder, meta_name, mode, _log).open(writable=fix)
+            n = store.count
+            if not n:
+                continue
+            if embedder is None:
+                m = store.meta.get("model", "ViT-B-32")
+                p = store.meta.get("pretrained", "laion2b_s34b_b79k")
+                embedder = ClipEmbedder(m, p, device, _log)
 
-        cache = {}
+            cache = {}
 
-        def sim(i: int) -> Optional[float]:
-            if i in cache:
-                return cache[i]
-            r = store.records[i]
-            s = None
-            if r and r.get("path") and os.path.exists(r["path"]):
-                # Index cũ không xoay theo EXIF -> thử cả 2 cách, lấy giá trị tốt nhất.
-                for use_exif in (True, False):
-                    try:
-                        img, (w, h) = load_image(r["path"], 1024, exif=use_exif)
-                        if r.get("box"):
-                            sx, sy = img.size[0] / max(w, 1), img.size[1] / max(h, 1)
-                            x1, y1, x2, y2 = r["box"]
-                            img = img.crop((int(x1 * sx), int(y1 * sy), int(x2 * sx), int(y2 * sy)))
-                        v = embedder.embed_images([img])[0]
-                        val = float(np.dot(v, store.index.reconstruct(i)))
-                        s = val if s is None else max(s, val)
-                    except Exception:
-                        pass
-                    if s is not None and s >= threshold:
-                        break
-            cache[i] = s
-            return s
+            def sim(i: int) -> Optional[float]:
+                if i in cache:
+                    return cache[i]
+                r = store.records[i]
+                s = None
+                if r and r.get("path") and not is_gdrive_path(r["path"]) and os.path.exists(long_path(r["path"])):
+                    # Index cũ không xoay theo EXIF -> thử cả 2 cách, lấy giá trị tốt nhất.
+                    for use_exif in (True, False):
+                        try:
+                            img, (w, h) = load_image(r["path"], 1024, exif=use_exif)
+                            if r.get("box"):
+                                sx, sy = img.size[0] / max(w, 1), img.size[1] / max(h, 1)
+                                x1, y1, x2, y2 = r["box"]
+                                img = img.crop((int(x1 * sx), int(y1 * sy), int(x2 * sx), int(y2 * sy)))
+                            v = embedder.embed_images([img])[0]
+                            val = float(np.dot(v, store.index.reconstruct(i)))
+                            s = val if s is None else max(s, val)
+                        except Exception:
+                            pass
+                        if s is not None and s >= threshold:
+                            break
+                cache[i] = s
+                return s
 
-        def good(i: int) -> Optional[bool]:
-            # Xét vài vị trí lân cận để tránh kết luận sai vì 1 ảnh bị sửa.
-            vals = [sim(j) for j in range(i, min(n, i + 3))]
-            vals = [v for v in vals if v is not None]
-            if not vals:
-                return None
-            return max(vals) >= threshold
+            def good(i: int) -> Optional[bool]:
+                # Xét vài vị trí lân cận để tránh kết luận sai vì 1 ảnh bị sửa.
+                vals = [sim(j) for j in range(i, min(n, i + 3))]
+                vals = [v for v in vals if v is not None]
+                if not vals:
+                    return None
+                return max(vals) >= threshold
 
-        probes = sorted(set(int(x) for x in np.linspace(0, n - 1, min(samples, n))))
-        results = [(i, good(i)) for i in probes]
-        bad = [i for i, g in results if g is False]
-        checked = sum(1 for _, g in results if g is not None)
-        if not bad:
-            _log(f"[{sub}] {checked} mẫu khớp — index đúng nội dung.")
-            continue
-        # Tìm chính xác vị trí lệch đầu tiên (nhị phân giữa mẫu tốt cuối và mẫu xấu đầu).
-        first_bad = bad[0]
-        prev_good = max([i for i, g in results if g and i < first_bad], default=-1)
-        lo, hi = prev_good, first_bad
-        while hi - lo > 1:
-            mid = (lo + hi) // 2
-            g = good(mid)
-            if g is None:
-                # Không kiểm được (file mất) -> thu hẹp an toàn về phía trái.
-                hi = mid
-            elif g:
-                lo = mid
+            probes = sorted(set(int(x) for x in np.linspace(0, n - 1, min(samples, n))))
+            results = [(i, good(i)) for i in probes]
+            bad = [i for i, g in results if g is False]
+            checked = sum(1 for _, g in results if g is not None)
+            if not bad:
+                _log(f"[{sub}] {checked} mẫu khớp — index đúng nội dung.")
+                continue
+            # Tìm chính xác vị trí lệch đầu tiên (nhị phân giữa mẫu tốt cuối và mẫu xấu đầu).
+            first_bad = bad[0]
+            prev_good = max([i for i, g in results if g and i < first_bad], default=-1)
+            lo, hi = prev_good, first_bad
+            while hi - lo > 1:
+                mid = (lo + hi) // 2
+                g = good(mid)
+                if g is None:
+                    # Không kiểm được (file mất) -> thu hẹp an toàn về phía trái.
+                    hi = mid
+                elif g:
+                    lo = mid
+                else:
+                    hi = mid
+            _log(f"[{sub}] PHÁT HIỆN LỆCH NỘI DUNG từ vị trí {hi}/{n} "
+                 f"({len(bad)}/{checked} mẫu sai).")
+            if fix:
+                if not backed_up:
+                    backup(index_root)
+                    backed_up = True
+                store.remove_ids(list(range(hi, n)))
+                _log(f"[{sub}] Đã cắt index còn {store.count}. Chạy index để bổ sung {n - hi} mục.")
             else:
-                hi = mid
-        _log(f"[{sub}] PHÁT HIỆN LỆCH NỘI DUNG từ vị trí {hi}/{n} "
-             f"({len(bad)}/{checked} mẫu sai).")
-        if fix:
-            if not backed_up:
-                backup(index_root)
-                backed_up = True
-            store.remove_ids(list(range(hi, n)))
-            _log(f"[{sub}] Đã cắt index còn {store.count}. Chạy index để bổ sung {n - hi} mục.")
-        else:
-            _log("  -> Chạy lại với --fix (hoặc nút 'Kiểm tra sâu & sửa' trong app) để sửa.")
+                _log("  -> Chạy lại với --fix (hoặc nút 'Kiểm tra sâu & sửa' trong app) để sửa.")
     _log("@@DONE")
 
 

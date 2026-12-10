@@ -11,7 +11,7 @@
 #ifndef AppVersion
   #define AppVersion "2.0.0"
 #endif
-#define AppName "Image Finder"
+#define AppName "Yet Another Image Finder"
 #define AppExe "ImageFinder.exe"
 #define AppRunName "ImageFinder"
 #ifndef SourceDir
@@ -23,7 +23,7 @@ AppId={{8C1E7B0E-5B7A-4B8E-9F2C-7E1B3D2A9F10}
 AppName={#AppName}
 AppVersion={#AppVersion}
 AppVerName={#AppName} {#AppVersion}
-AppPublisher=Image Finder
+AppPublisher=Yet Another Image Finder
 DefaultDirName={autopf}\ImageFinder
 DefaultGroupName={#AppName}
 DisableProgramGroupPage=yes
@@ -57,11 +57,11 @@ Name: "english"; MessagesFile: "compiler:Default.isl"
 vietnamese.GroupShortcuts=Lối tắt:
 vietnamese.TaskDesktop=Tạo biểu tượng trên Desktop
 vietnamese.GroupStartup=Khởi động cùng Windows (chỉ cho tài khoản này, không cần Admin):
-vietnamese.TaskAutostart=Tự chạy Image Finder khi đăng nhập Windows (ẩn dưới khay hệ thống)
+vietnamese.TaskAutostart=Tự chạy Yet Another Image Finder khi đăng nhập Windows (ẩn dưới khay hệ thống)
 vietnamese.TaskAutoWeb=Tự bật Web tìm kiếm để tìm ảnh được ngay
 vietnamese.TaskAutoIndex=Tự cập nhật index cho ảnh mới (chạy nền)
-vietnamese.LaunchApp=Mở Image Finder ngay
-vietnamese.AskDeleteData=Xoá luôn dữ liệu của Image Finder (index ảnh, cài đặt, model đã tải)?%n%n%1%n%nChọn "No" để giữ lại (cài lại sẽ dùng tiếp được).
+vietnamese.LaunchApp=Mở Yet Another Image Finder ngay
+vietnamese.AskDeleteData=Xoá luôn dữ liệu của Yet Another Image Finder (index ảnh, cài đặt, model đã tải)?%n%n%1%n%nChọn "No" để giữ lại (cài lại sẽ dùng tiếp được).
 vietnamese.StartupNote=Có thể bật/tắt lại bất kỳ lúc nào trong app: tab "Khởi động cùng Windows".
 vietnamese.LegacyTitle=Dữ liệu từ bản portable cũ
 vietnamese.LegacyDesc=Đã dùng bản portable (run_portable.bat) trước đây?
@@ -70,18 +70,18 @@ vietnamese.LegacyNo=Không — cài mới
 vietnamese.LegacyYes=Có — chọn thư mục bản cũ để kế thừa
 vietnamese.LegacyDirTitle=Thư mục bản portable cũ
 vietnamese.LegacyDirDesc=Chọn thư mục chứa run_portable.bat / imagefinder_config.ini của bản cũ.
-vietnamese.LegacyDirSub=Lần mở đầu tiên, Image Finder sẽ dùng tại chỗ index cũ và nhập danh sách thư mục ảnh, cài đặt. Có thể sao chép sang thư mục của Image Finder sau, trong app: Bảo trì index › Nhập từ bản cũ.
+vietnamese.LegacyDirSub=Lần mở đầu tiên, Yet Another Image Finder sẽ dùng tại chỗ index cũ và nhập danh sách thư mục ảnh, cài đặt. Có thể sao chép sang thư mục dữ liệu sau, trong app: Bảo trì index › Nhập từ bản cũ.
 vietnamese.LegacyDirLabel=Thư mục bản cũ:
 vietnamese.LegacyDirMissing=Thư mục không tồn tại:%n%1
 vietnamese.LegacyNotFound=Không thấy imagefinder_config.ini hay thư mục index trong:%n%1%n%nVẫn dùng thư mục này?
 english.GroupShortcuts=Shortcuts:
 english.TaskDesktop=Create a desktop icon
 english.GroupStartup=Start with Windows (this account only, no admin rights needed):
-english.TaskAutostart=Start Image Finder when I sign in (hidden in the system tray)
+english.TaskAutostart=Start Yet Another Image Finder when I sign in (hidden in the system tray)
 english.TaskAutoWeb=Start the search web page automatically
 english.TaskAutoIndex=Update the index for new images in the background
-english.LaunchApp=Launch Image Finder
-english.AskDeleteData=Also delete Image Finder data (image index, settings, downloaded models)?%n%n%1%n%nChoose "No" to keep it for a later reinstall.
+english.LaunchApp=Launch Yet Another Image Finder
+english.AskDeleteData=Also delete Yet Another Image Finder data (image index, settings, downloaded models)?%n%n%1%n%nChoose "No" to keep it for a later reinstall.
 english.StartupNote=You can change this any time in the app: "Start with Windows" tab.
 english.LegacyTitle=Data from the old portable version
 english.LegacyDesc=Have you used the portable version (run_portable.bat) before?
@@ -90,7 +90,7 @@ english.LegacyNo=No — fresh install
 english.LegacyYes=Yes — choose the old folder to reuse
 english.LegacyDirTitle=Old portable folder
 english.LegacyDirDesc=Choose the folder containing run_portable.bat / imagefinder_config.ini.
-english.LegacyDirSub=On first launch Image Finder reuses the old index in place and imports the image folders and settings. You can copy it later in the app: Index maintenance › Import from old version.
+english.LegacyDirSub=On first launch Yet Another Image Finder reuses the old index in place and imports the image folders and settings. You can copy it later in the app: Index maintenance › Import from old version.
 english.LegacyDirLabel=Old folder:
 english.LegacyDirMissing=Folder does not exist:%n%1
 english.LegacyNotFound=No imagefinder_config.ini or index folder found in:%n%1%n%nUse this folder anyway?

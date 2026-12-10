@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import configparser
+import json
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -37,6 +38,7 @@ DEFAULTS: Dict[str, Dict[str, str]] = {
         "port": "7860",
         "window_geometry": "",
         "open_browser_on_start": "true",
+        "theme": "dark",
     },
     "STARTUP": {
         # Giá trị thực của "khởi động cùng Windows" nằm trong registry HKCU;
@@ -55,6 +57,14 @@ DEFAULTS: Dict[str, Dict[str, str]] = {
         # Credential Manager của user, không bao giờ nằm trong INI.
         "shares": "",
         "reconnect_on_start": "true",
+    },
+    "GDRIVE": {
+        "client_id": "",
+        "client_secret": "",
+        "accounts": "",
+        "folder_labels": "{}",
+        "thumb_size": "1024",
+        "workers": "4",
     },
 }
 
@@ -201,9 +211,21 @@ class Config:
     def clip_model(self) -> str:
         return self._get("SCAN", "clip_model").strip() or DEFAULT_CLIP_MODEL
 
+    @clip_model.setter
+    def clip_model(self, v: str) -> None:
+        v = (v or "").strip()
+        if v:
+            self._set("SCAN", "clip_model", v)
+
     @property
     def clip_pretrained(self) -> str:
         return self._get("SCAN", "clip_pretrained").strip() or DEFAULT_CLIP_PRETRAINED
+
+    @clip_pretrained.setter
+    def clip_pretrained(self, v: str) -> None:
+        v = (v or "").strip()
+        if v:
+            self._set("SCAN", "clip_pretrained", v)
 
     @property
     def download_cloud_files(self) -> bool:
@@ -216,6 +238,10 @@ class Config:
     @property
     def network_workers(self) -> int:
         return self._int("SCAN", "network_workers", 1, 32)
+
+    @network_workers.setter
+    def network_workers(self, v: int) -> None:
+        self._set("SCAN", "network_workers", max(1, min(32, int(v))))
 
     # ---------------- DETECTION ----------------
     @property
@@ -245,6 +271,10 @@ class Config:
     @property
     def min_box_ratio(self) -> float:
         return self._float("DETECTION", "min_box_ratio", 0.0, 0.5)
+
+    @min_box_ratio.setter
+    def min_box_ratio(self, v: float) -> None:
+        self._set("DETECTION", "min_box_ratio", round(max(0.0, min(0.5, float(v))), 4))
 
     # ---------------- UI ----------------
     @property
@@ -279,6 +309,17 @@ class Config:
     def open_browser_on_start(self, v: bool) -> None:
         self._set("UI", "open_browser_on_start", bool(v))
 
+    @property
+    def theme(self) -> str:
+        v = self._get("UI", "theme").strip().lower()
+        return v if v in ("dark", "light") else "dark"
+
+    @theme.setter
+    def theme(self, v: str) -> None:
+        v = (v or "").strip().lower()
+        if v in ("dark", "light"):
+            self._set("UI", "theme", v)
+
     # ---------------- STARTUP ----------------
     def get_startup(self, key: str) -> bool:
         return self._bool("STARTUP", key)
@@ -304,6 +345,70 @@ class Config:
     @property
     def reconnect_on_start(self) -> bool:
         return self._bool("NETWORK", "reconnect_on_start")
+
+    # ---------------- GDRIVE ----------------
+    @property
+    def gdrive_client_id(self) -> str:
+        return self._get("GDRIVE", "client_id").strip()
+
+    @gdrive_client_id.setter
+    def gdrive_client_id(self, v: str) -> None:
+        self._set("GDRIVE", "client_id", (v or "").strip())
+
+    @property
+    def gdrive_client_secret(self) -> str:
+        return self._get("GDRIVE", "client_secret").strip()
+
+    @gdrive_client_secret.setter
+    def gdrive_client_secret(self, v: str) -> None:
+        self._set("GDRIVE", "client_secret", (v or "").strip())
+
+    @property
+    def gdrive_accounts(self) -> List[str]:
+        return self._split(self._get("GDRIVE", "accounts"))
+
+    def add_gdrive_account(self, account: str) -> None:
+        account = (account or "").strip()
+        if not account:
+            return
+        items = [x for x in self.gdrive_accounts if x.lower() != account.lower()]
+        self._set("GDRIVE", "accounts", "|".join(items + [account]))
+
+    def remove_gdrive_account(self, account: str) -> None:
+        items = [x for x in self.gdrive_accounts if x.lower() != (account or "").lower()]
+        self._set("GDRIVE", "accounts", "|".join(items))
+
+    @property
+    def gdrive_folder_labels(self) -> Dict[str, str]:
+        try:
+            v = json.loads(self._get("GDRIVE", "folder_labels") or "{}")
+            return v if isinstance(v, dict) else {}
+        except ValueError:
+            return {}
+
+    def set_gdrive_folder_label(self, uri: str, label: str) -> None:
+        labels = self.gdrive_folder_labels
+        if label:
+            labels[uri] = label
+        else:
+            labels.pop(uri, None)
+        self._set("GDRIVE", "folder_labels", json.dumps(labels, ensure_ascii=False))
+
+    @property
+    def gdrive_thumb_size(self) -> int:
+        return self._int("GDRIVE", "thumb_size", 256, 4096)
+
+    @gdrive_thumb_size.setter
+    def gdrive_thumb_size(self, v: int) -> None:
+        self._set("GDRIVE", "thumb_size", max(256, min(4096, int(v))))
+
+    @property
+    def gdrive_workers(self) -> int:
+        return self._int("GDRIVE", "workers", 1, 16)
+
+    @gdrive_workers.setter
+    def gdrive_workers(self, v: int) -> None:
+        self._set("GDRIVE", "workers", max(1, min(16, int(v))))
 
     # ---------------- RECENT ----------------
     @property

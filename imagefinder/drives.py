@@ -15,6 +15,10 @@ _SEP = re.compile(r"[\\/]+")
 _IP = re.compile(r"(?:\d{1,3}\.){3}\d{1,3}")
 
 
+def is_gdrive_path(path_str) -> bool:
+    return str(path_str or "").strip().lower().startswith("gdrive://")
+
+
 def canonical_drive(path_str) -> str:
     """Trả về gốc ổ đĩa/share của một đường dẫn.
 
@@ -28,6 +32,12 @@ def canonical_drive(path_str) -> str:
     if not s:
         return ""
     lower = s.lower()
+
+    # Google Drive API URI: gdrive://<account>/<id> -> gdrive://<account>
+    if lower.startswith("gdrive://"):
+        rest = s[len("gdrive://"):].strip("/")
+        account = rest.split("/", 1)[0] if rest else ""
+        return f"gdrive://{account.lower()}" if account else "gdrive://"
 
     # Đường dẫn UNC viết bằng '/' ('//server/share') -> đổi sang '\\'.
     if s.startswith("//") and not lower.startswith("//?/"):
@@ -100,8 +110,8 @@ def condense_drives(drives: Iterable[str]) -> List[str]:
         srv, shr = unc_server_share(d)
         if srv and shr is None and srv.lower() in servers_with_share:
             hidden.add(d)
-    # Ổ cục bộ trước, ổ mạng sau.
-    return sorted(ds - hidden, key=lambda x: (x.startswith("\\"), x.lower()))
+    # Ổ cục bộ trước, ổ mạng sau, cloud URI cuối cùng.
+    return sorted(ds - hidden, key=lambda x: (is_gdrive_path(x), x.startswith("\\"), x.lower()))
 
 
 def drive_matches(candidate: str, selected: Set[str]) -> bool:
@@ -109,6 +119,9 @@ def drive_matches(candidate: str, selected: Set[str]) -> bool:
     cand = canonical_drive(candidate)
     if cand in selected:
         return True
+    if is_gdrive_path(cand):
+        cand_l = cand.lower()
+        return any(is_gdrive_path(s) and canonical_drive(s).lower() == cand_l for s in selected)
     c_srv, c_shr = unc_server_share(cand)
     if not c_srv:
         return False

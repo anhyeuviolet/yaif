@@ -35,7 +35,7 @@ jobs:
       - name: Unit tests (không cần torch)
         run: |
           python -m pip install --upgrade pip
-          python -m pip install faiss-cpu==1.12.0 numpy==2.1.2 Pillow==11.0.0 ImageHash==4.3.2 pytest
+          python -m pip install faiss-cpu==1.12.0 numpy==2.1.2 Pillow==11.0.0 ImageHash==4.3.2 fastapi uvicorn httpx python-multipart pytest
           python -m pytest -q tests
 
   build:
@@ -185,6 +185,6 @@ jobs:
         with:
           tag_name: ${{ github.event_name == 'workflow_dispatch' && inputs.release_tag || github.ref_name }}
           target_commitish: ${{ github.event_name == 'workflow_dispatch' && inputs.release_target || github.sha }}
-          name: Image Finder ${{ github.event_name == 'workflow_dispatch' && inputs.release_tag || github.ref_name }}
+          name: Yet Another Image Finder ${{ github.event_name == 'workflow_dispatch' && inputs.release_tag || github.ref_name }}
           generate_release_notes: true
           files: dist/ImageFinder-Setup-*.exe

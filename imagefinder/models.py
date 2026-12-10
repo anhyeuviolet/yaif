@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
-from typing import Callable, List, Optional, Sequence
+from typing import Callable, Dict, List, Optional, Sequence
 
 import numpy as np
 
@@ -19,6 +19,83 @@ from . import paths
 YOLO_WEIGHTS = "yolov8s.pt"
 
 Log = Callable[[str], None]
+
+MODEL_PRESETS: List[Dict[str, object]] = [
+    {
+        "id": "clip-vit-b32",
+        "model": "ViT-B-32",
+        "pretrained": "laion2b_s34b_b79k",
+        "label": "CLIP ViT-B/32 (Mặc định · Nhanh)",
+        "desc": "Tương thích index cũ v1/v2. Nhanh, nhẹ, tìm tiếng Anh chuẩn.",
+        "multilingual": False,
+        "dim": 512,
+        "prompt_style": "clip_en",
+    },
+    {
+        "id": "clip-vit-b16",
+        "model": "ViT-B-16",
+        "pretrained": "laion2b_s34b_b88k",
+        "label": "CLIP ViT-B/16 (Chi tiết cao)",
+        "desc": "Chính xác hơn ViT-B/32 với chi tiết nhỏ; tìm tiếng Anh.",
+        "multilingual": False,
+        "dim": 512,
+        "prompt_style": "clip_en",
+    },
+    {
+        "id": "siglip2-b32",
+        "model": "ViT-B-32-SigLIP2-256",
+        "pretrained": "webli",
+        "label": "Google SigLIP 2 B/32 (Tiếng Việt · Nhanh)",
+        "desc": "Hỗ trợ tiếng Việt & đa ngôn ngữ, chất lượng vượt trội. Cần tạo index mới.",
+        "multilingual": True,
+        "dim": 768,
+        "prompt_style": "siglip",
+    },
+    {
+        "id": "siglip2-b16",
+        "model": "ViT-B-16-SigLIP2-256",
+        "pretrained": "webli",
+        "label": "Google SigLIP 2 B/16 (Tiếng Việt · Chính xác cao)",
+        "desc": "Độ chính xác rất cao cho cả tiếng Việt & tiếng Anh. Chậm hơn B/32.",
+        "multilingual": True,
+        "dim": 768,
+        "prompt_style": "siglip",
+    },
+    {
+        "id": "mclip-xlmr",
+        "model": "xlm-roberta-base-ViT-B-32",
+        "pretrained": "laion5b_s13b_b90k",
+        "label": "Multilingual CLIP XLM-R (Tiếng Việt · 512d)",
+        "desc": "Tìm tốt bằng tiếng Việt & 100+ ngôn ngữ (nền tảng XLM-RoBERTa).",
+        "multilingual": True,
+        "dim": 512,
+        "prompt_style": "raw",
+    },
+]
+
+
+def is_multilingual_model(model: str) -> bool:
+    m = (model or "").lower()
+    return any(k in m for k in ("siglip", "xlm", "nllb", "mclip"))
+
+
+def format_text_prompts(text: str, model: str) -> List[str]:
+    """Sinh danh sách prompt tối ưu theo loại model và ngôn ngữ của câu truy vấn."""
+    q = " ".join((text or "").strip().split())
+    if not q:
+        return []
+    has_non_ascii = any(ord(ch) > 127 for ch in q)
+    low = q.lower()
+    if is_multilingual_model(model):
+        if "siglip" in (model or "").lower() and not has_non_ascii and len(q.split()) <= 4:
+            if not low.startswith(("a ", "an ", "the ", "photo")):
+                return [q, f"a photo of {q}"]
+        return [q]
+    if has_non_ascii:
+        return [q]
+    if low.startswith(("a ", "an ", "the ", "photo", "image", "picture", "close-up")):
+        return [q]
+    return [f"a photo of {q}", f"an image of {q}", q]
 
 
 def _torch():
@@ -100,6 +177,12 @@ class ClipEmbedder:
                 + (f" (file: {local.name})" if local else ""))
         try:
             m, _, prep = open_clip.create_model_and_transforms(model, pretrained=src, device=self.device)
+            tokenizer = open_clip.get_tokenizer(model)
+        except ModuleNotFoundError as e:
+            raise ModelLoadError(
+                f"Model {model} cần thư viện bổ sung ({e.name}). "
+                f"Chạy: pip install transformers sentencepiece"
+            ) from e
         except Exception as e:
             if local is None:
                 raise ModelLoadError(
@@ -110,7 +193,7 @@ class ClipEmbedder:
         m.eval()
         self.model = m
         self.preprocess = prep
-        self.tokenizer = open_clip.get_tokenizer(model)
+        self.tokenizer = tokenizer
         self.use_amp = self.device.startswith("cuda")
 
     def _encode(self, fn, x) -> np.ndarray:

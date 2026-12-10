@@ -1,0 +1,203 @@
+"""Kiểm thử FastAPI backend, ThumbCache, IndexLock, prompt tiếng Việt, lọc & crop."""
+
+import io
+import json
+import os
+
+import faiss
+import numpy as np
+import pytest
+from fastapi.testclient import TestClient
+from PIL import Image
+
+from conftest import FakeDetector, make_image
+from imagefinder import doctor
+from imagefinder.config import Config
+from imagefinder.imaging import long_path
+from imagefinder.index_store import IndexLock, IndexLockedError, VectorStore, read_jsonl
+from imagefinder.indexer import Options, run_indexing
+from imagefinder.models import format_text_prompts, is_multilingual_model
+from imagefinder.search_app import GLOBAL_MODE, OBJECT_MODE, SearchEngine
+from imagefinder.server import create_app
+from imagefinder.thumbs import ThumbCache
+
+
+def test_format_text_prompts_vi_and_en():
+    assert is_multilingual_model("ViT-B-32-SigLIP2-256") is True
+    assert is_multilingual_model("xlm-roberta-base-ViT-B-32") is True
+    assert is_multilingual_model("ViT-B-32") is False
+
+    # CLIP tiếng Anh: bọc prompt ensemble
+    assert format_text_prompts("red car", "ViT-B-32") == [
+        "a photo of red car", "an image of red car", "red car"
+    ]
+    # CLIP tiếng Anh với từ tiếng Việt: giữ nguyên
+    assert format_text_prompts("con mèo trắng", "ViT-B-32") == ["con mèo trắng"]
+    # SigLIP2 tiếng Việt: giữ nguyên
+    assert format_text_prompts("hoàng hôn trên biển", "ViT-B-32-SigLIP2-256") == [
+        "hoàng hôn trên biển"
+    ]
+
+
+def test_index_lock_blocks_concurrent_writer(tmp_path):
+    lock1 = IndexLock(tmp_path)
+    lock2 = IndexLock(tmp_path)
+    lock1.acquire()
+    try:
+        with pytest.raises(IndexLockedError):
+            lock2.acquire()
+    finally:
+        lock1.release()
+    # Sau khi release, khoá lại được bình thường
+    with IndexLock(tmp_path):
+        assert (tmp_path / ".imagefinder.lock").exists()
+
+
+def test_doctor_repair_respects_long_path_and_gdrive(tmp_path):
+    # Tạo file đường dẫn dài > 260 ký tự trên Windows
+    deep = tmp_path / ("sub_" + "a" * 80) / ("sub_" + "b" * 80) / ("sub_" + "c" * 80)
+    os.makedirs(long_path(deep), exist_ok=True)
+    deep_img = deep / "deep_photo.jpg"
+    make_image(deep_img, (10, 20, 30))
+
+    missing_img = tmp_path / "gone.jpg"
+    gd_uri = "gdrive://user@gmail.com/file_99"
+
+    root = tmp_path / "index"
+    g = root / "global"
+    g.mkdir(parents=True)
+    idx = faiss.IndexFlatIP(4)
+    idx.add(np.eye(4, dtype="float32")[:3])
+    faiss.write_index(idx, str(g / "index.faiss"))
+    recs = [
+        {"path": str(deep_img)},
+        {"path": str(missing_img)},
+        {"path": gd_uri, "drive": "gdrive://user@gmail.com"},
+    ]
+    (g / "paths.jsonl").write_text("".join(json.dumps(r) + "\n" for r in recs), encoding="utf-8")
+
+    doctor.repair(root, prune_missing=True)
+    out = [r["path"] for r in read_jsonl(g / "paths.jsonl")]
+    assert str(deep_img) in out
+    assert gd_uri in out
+    assert str(missing_img) not in out
+
+
+def test_thumb_cache_local_and_clear(tmp_path):
+    img_path = make_image(tmp_path / "pic.jpg", (200, 120, 60), size=(300, 200))
+    cache = ThumbCache(tmp_path / "thumbs")
+    b1 = cache.get_or_create_local(str(img_path), mtime=100, size=50, max_side=240)
+    assert len(b1) > 20
+    # Xoá ảnh gốc -> vẫn đọc được từ cache
+    img_path.unlink()
+    b2 = cache.get_or_create_local(str(img_path), mtime=100, size=50, max_side=240)
+    assert b1 == b2
+    st = cache.stats()
+    assert st["count"] == 1 and st["size_bytes"] == len(b1)
+    assert cache.clear() == 1
+    assert cache.stats()["count"] == 0
+
+
+def test_search_engine_crop_negative_and_filters(tmp_path, library, fake_embedder):
+    lib, files = library
+    out = tmp_path / "index"
+    run_indexing([str(lib)], out, Options(mode="both", batch_size=4),
+                 fake_embedder, lambda: FakeDetector(), log=lambda m: None)
+
+    eng = SearchEngine(out, "cpu", log=lambda m: None)
+    eng.embedder = fake_embedder
+    eng.detector = FakeDetector()
+
+    # detect_query trả về boxes hợp lệ
+    q_img = Image.open(files[0])
+    det = eng.detect_query(q_img)
+    assert det["width"] > 0 and len(det["boxes"]) == 1
+
+    # crop_box + negative_text
+    hits_crop, _ = eng.search(
+        q_img, "red", GLOBAL_MODE, eng.drives, 10, False, 4,
+        negative_text="blue", text_weight=0.4, crop_box=[0.0, 0.0, 0.5, 0.5],
+    )
+    assert len(hits_crop) > 0
+
+    # folder_prefix filter chỉ giữ thư mục /a/
+    hits_a, _ = eng.search(
+        q_img, "", GLOBAL_MODE, eng.drives, 10, False, 4,
+        folder_prefix=os.sep + "a" + os.sep,
+    )
+    assert len(hits_a) == 3 and all((os.sep + "a" + os.sep) in h.path for h in hits_a)
+
+    # label_filter trong object mode
+    hits_obj, _ = eng.search(q_img, "", OBJECT_MODE, eng.drives, 10, False, 4, label_filter="thing")
+    assert len(hits_obj) == 6
+    hits_none, _ = eng.search(q_img, "", OBJECT_MODE, eng.drives, 10, False, 4, label_filter="nonexistent")
+    assert hits_none == []
+
+    # min_score cao loại bỏ các ảnh không khớp
+    hits_high, _ = eng.search(q_img, "", GLOBAL_MODE, eng.drives, 10, False, 4, min_score=0.99)
+    assert len(hits_high) >= 1 and all(h.score >= 0.99 for h in hits_high)
+
+
+def test_fastapi_server_endpoints(tmp_path, library, fake_embedder, monkeypatch):
+    lib, files = library
+    out = tmp_path / "index"
+    run_indexing([str(lib)], out, Options(mode="both", batch_size=4),
+                 fake_embedder, lambda: FakeDetector(), log=lambda m: None)
+
+    cfg = Config(tmp_path / "cfg.ini")
+    cfg.index_directory = str(out)
+    cfg.save()
+
+    eng = SearchEngine(out, "cpu", log=lambda m: None)
+    eng.embedder = fake_embedder
+    eng.detector = FakeDetector()
+
+    monkeypatch.setattr("imagefinder.paths.thumbs_dir", lambda: tmp_path / "thumbs")
+    app = create_app(cfg=cfg, index_dir=out, engine=eng, standalone=False)
+    client = TestClient(app)
+
+    r = client.get("/")
+    assert r.status_code == 200 and "Yet Another Image Finder" in r.text
+
+    st = client.get("/api/state").json()
+    assert st["engine"]["global_count"] == 6
+    assert len(st["model_presets"]) >= 4
+
+    # Search bằng upload ảnh + crop_box
+    buf = io.BytesIO()
+    Image.open(files[0]).save(buf, format="PNG")
+    res = client.post(
+        "/api/search",
+        files={"image": ("q.png", buf.getvalue(), "image/png")},
+        data={"mode": OBJECT_MODE, "topk": "5", "crop_box": "[0.0,0.0,0.8,0.8]"},
+    )
+    assert res.status_code == 200
+    payload = res.json()
+    assert len(payload["hits"]) == 5
+    assert payload["hits"][0]["box_norm"] is not None
+
+    # Thumbnail WebP
+    t_res = client.get("/api/thumb", params={"path": str(files[0])})
+    assert t_res.status_code == 200 and t_res.headers["content-type"] == "image/webp"
+
+    # detect_query
+    d_res = client.post("/api/detect_query", files={"image": ("q.png", buf.getvalue(), "image/png")})
+    assert d_res.status_code == 200 and len(d_res.json()["boxes"]) == 1
+
+    # Roots add/remove & settings update
+    r_add = client.post("/api/roots/add", json={"path": str(lib)})
+    assert r_add.status_code == 200 and str(lib) in r_add.json()["image_roots"]
+    r_rem = client.post("/api/roots/remove", json={"path": str(lib)})
+    assert r_rem.status_code == 200 and str(lib) not in r_rem.json()["image_roots"]
+
+    s_res = client.post("/api/settings", json={"clip_model": "ViT-B-32-SigLIP2-256", "clip_pretrained": "webli", "theme": "light"})
+    assert s_res.status_code == 200
+    assert cfg.clip_model == "ViT-B-32-SigLIP2-256" and cfg.theme == "light"
+
+    # Google Drive client config
+    gd_res = client.post("/api/gdrive/client", data={"raw_json": json.dumps({"installed": {"client_id": "abc", "client_secret": "xyz"}})})
+    assert gd_res.status_code == 200 and gd_res.json()["client_configured"] is True
+
+    # Clear cache
+    c_res = client.post("/api/cache/clear")
+    assert c_res.status_code == 200 and c_res.json()["removed"] == 1

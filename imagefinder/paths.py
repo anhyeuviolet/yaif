@@ -125,6 +125,26 @@ def logs_dir() -> Path:
     return d
 
 
+def thumbs_dir() -> Path:
+    d = data_dir() / "cache" / "thumbs"
+    d.mkdir(parents=True, exist_ok=True)
+    return d
+
+
+def gdrive_tokens_dir() -> Path:
+    d = data_dir() / "gdrive_tokens"
+    d.mkdir(parents=True, exist_ok=True)
+    return d
+
+
+def web_dir() -> Path:
+    """Thư mục chứa giao diện web tĩnh (HTML/CSS/JS)."""
+    local = Path(__file__).resolve().parent / "web"
+    if local.is_dir():
+        return local
+    return bundle_dir() / "imagefinder" / "web"
+
+
 def temp_dir() -> Path:
     d = data_dir() / "tmp"
     d.mkdir(parents=True, exist_ok=True)
@@ -138,20 +158,18 @@ def setup_runtime_env() -> None:
     """
     env = os.environ
     env.setdefault("PYTHONIOENCODING", "utf-8")
-    env.setdefault("GRADIO_ANALYTICS_ENABLED", "False")
     env.setdefault("HF_HUB_DISABLE_TELEMETRY", "1")
     env.setdefault("DO_NOT_TRACK", "1")
     # Ultralytics: không tự pip install (cần mạng/quyền), không ghi settings ra ngoài.
     env.setdefault("YOLO_AUTOINSTALL", "false")
     env.setdefault("YOLO_VERBOSE", "false")
     env.setdefault("YOLO_CONFIG_DIR", str(data_dir() / "ultralytics"))
-    env.setdefault("GRADIO_TEMP_DIR", str(temp_dir() / "gradio"))
     env.setdefault("MPLCONFIGDIR", str(temp_dir() / "matplotlib"))
     if is_frozen():
         # Bản cài đặt: cache model nằm trong data_dir để dễ quản lý/gỡ bỏ.
         env.setdefault("HF_HOME", str(models_dir() / "huggingface"))
         env.setdefault("TORCH_HOME", str(models_dir() / "torch"))
-    for key in ("YOLO_CONFIG_DIR", "GRADIO_TEMP_DIR", "MPLCONFIGDIR"):
+    for key in ("YOLO_CONFIG_DIR", "MPLCONFIGDIR"):
         try:
             Path(env[key]).mkdir(parents=True, exist_ok=True)
         except OSError:

@@ -5,6 +5,12 @@ faiss-cpu==1.12.0
 Pillow==11.0.0
 ImageHash==4.3.2
 numpy==2.1.2
-gradio==5.44.1
 ultralytics==8.3.192
 pystray==0.19.5
+fastapi>=0.115.0
+uvicorn>=0.34.0
+python-multipart>=0.0.20
+httpx>=0.28.0
+pywebview>=5.4
+transformers>=4.46.0
+sentencepiece>=0.2.0

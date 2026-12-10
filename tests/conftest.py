@@ -37,6 +37,17 @@ class FakeEmbedder:
     def embed_images(self, images):
         return self.embed_tensors([self.preprocess(i) for i in images])
 
+    def embed_text(self, texts):
+        vecs = []
+        for t in texts:
+            b = np.zeros(DIM, dtype="float32")
+            for i, ch in enumerate((t or "").encode("utf-8")):
+                b[i % DIM] += (ch + 1)
+            if np.linalg.norm(b) == 0:
+                b[0] = 1.0
+            vecs.append(b / np.linalg.norm(b))
+        return np.stack(vecs).astype("float32")
+
 
 class FakeDetector:
     """Mỗi ảnh: 1 box ở nửa trái."""

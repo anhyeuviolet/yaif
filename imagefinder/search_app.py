@@ -1,17 +1,15 @@
-"""Web UI tìm ảnh (Gradio) — chỉ lắng nghe 127.0.0.1.
+"""Lõi tìm kiếm ảnh (CLIP/SigLIP + FAISS + YOLO) — không còn phụ thuộc Gradio.
 
-Cải tiến chất lượng / độ chính xác so với bản cũ:
-  * Lọc ổ đĩa được áp dụng NGAY TRONG FAISS (IDSelector) thay vì lọc sau top-50
-    -> không còn trường hợp chọn 1 ổ mà ra rất ít / không ra kết quả.
-  * Tự nới rộng số ứng viên cho tới khi đủ Top-K sau khi lọc trùng / file mất.
-  * "Lọc near-duplicate" thực sự loại ảnh gần trùng nhau trong kết quả (bản cũ
-    chỉ gắn nhãn [DUP]).
-  * Chế độ vật thể: mỗi ảnh chỉ xuất hiện 1 lần (box khớp nhất).
-  * Ảnh query được xoay theo EXIF giống lúc index.
-  * Tìm bằng mô tả chữ (CLIP text) và kết hợp ảnh + chữ.
-  * Tự nạp lại index khi indexer cập nhật, không cần khởi động lại.
+Cải tiến v3:
+  * Hỗ trợ model đa ngôn ngữ (SigLIP 2 / XLM-R) tìm tiếng Việt + prompt ensembling
+    cho CLIP tiếng Anh.
+  * Kết hợp ảnh + chữ có trọng số, trừ negative prompt, chọn/khoanh vùng vật thể
+    trực tiếp trên ảnh mẫu.
+  * Lọc theo thư mục con, nhãn YOLO, ngưỡng độ giống, nguồn (Local / SMB / Google Drive).
+  * Kiểm tra ổ mạng offline có timeout (1.5s) để không treo request.
 """
 
+from __future__ import annotations
 
 import argparse
 import os
@@ -19,15 +17,15 @@ import subprocess
 import sys
 import threading
 import time
-from concurrent.futures import ThreadPoolExecutor
+from collections import Counter
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 
-from . import APP_DISPLAY_NAME, paths
-from .drives import canonical_drive, condense_drives, drive_matches
+from . import paths
+from .drives import canonical_drive, condense_drives, drive_matches, is_gdrive_path
 from .imaging import long_path
 
 GLOBAL_MODE = "Toàn ảnh"
@@ -50,8 +48,16 @@ class Hit:
     path: str
     drive: str
     box: Optional[list] = None
+    wh: Optional[list] = None
     label: str = ""
     phash: str = ""
+    name: str = ""
+    folder: str = ""
+    conf: float = 0.0
+    mtime: int = 0
+    size: int = 0
+    web_url: str = ""
+    is_gdrive: bool = False
 
 
 @dataclass
@@ -59,6 +65,7 @@ class LoadedIndex:
     store: object
     drives: List[str] = field(default_factory=list)       # drive theo từng id
     drive_ids: Dict[str, np.ndarray] = field(default_factory=dict)
+    labels: List[Tuple[str, int]] = field(default_factory=list)
 
     @classmethod
     def build(cls, store) -> "LoadedIndex":
@@ -66,12 +73,20 @@ class LoadedIndex:
 
         drives = []
         groups: Dict[str, List[int]] = {}
+        label_counts: Counter = Counter()
         for i, r in enumerate(store.records):
             d = canonical_drive((r or {}).get("drive") or (r or {}).get("path")) if valid(r) else ""
             drives.append(d)
             if d:
                 groups.setdefault(d, []).append(i)
-        return cls(store, drives, {d: np.asarray(v, dtype="int64") for d, v in groups.items()})
+            if valid(r) and r.get("label"):
+                label_counts[str(r["label"])] += 1
+        return cls(
+            store,
+            drives,
+            {d: np.asarray(v, dtype="int64") for d, v in groups.items()},
+            label_counts.most_common(120),
+        )
 
     @property
     def ntotal(self) -> int:
@@ -99,13 +114,31 @@ class LoadedIndex:
                 params = faiss.SearchParameters(sel=faiss.IDSelectorBatch(allowed))
                 D, I = self.store.index.search(q, k, params=params)
             except Exception:
-                # FAISS cũ không hỗ trợ selector -> tính trực tiếp trên tập con.
                 vecs = self.store.index.reconstruct_batch(allowed)
                 scores = vecs @ q[0]
                 order = np.argsort(-scores)[:k]
                 return scores[order], allowed[order]
         mask = I[0] >= 0
         return D[0][mask], I[0][mask]
+
+
+def _check_dir_timeout(root: str, timeout: float = 1.5) -> bool:
+    """Kiểm tra thư mục mạng có timeout để không treo khi NAS rớt mạng."""
+    if not root.startswith("\\\\"):
+        return os.path.isdir(root)
+    res = [False]
+    done = threading.Event()
+
+    def probe() -> None:
+        try:
+            res[0] = os.path.isdir(root)
+        except OSError:
+            res[0] = False
+        finally:
+            done.set()
+
+    threading.Thread(target=probe, daemon=True).start()
+    return res[0] if done.wait(timeout) else False
 
 
 class SearchEngine:
@@ -123,14 +156,31 @@ class SearchEngine:
         self._drive_state: Dict[str, Tuple[bool, float]] = {}
         self.load_indexes()
 
+    def set_index_root(self, new_root: Path, device: Optional[str] = None) -> None:
+        new_root = Path(new_root)
+        with self.lock:
+            changed = os.path.normcase(str(new_root)) != os.path.normcase(str(self.root))
+            if device and device != self.device:
+                self.device = device
+                self.embedder = None
+                self.detector = None
+            if changed:
+                self.root = new_root
+                self._drive_state.clear()
+                self.embedder = None
+                self.detector = None
+                self.load_indexes()
+
     def drive_online(self, drive: str) -> bool:
         """Ổ mạng mất kết nối làm os.path.exists treo vài giây/lần -> kiểm 1 lần / 30s."""
+        if not drive or is_gdrive_path(drive):
+            return True
         now = time.time()
         st = self._drive_state.get(drive)
         if st and now - st[1] < 30:
             return st[0]
         root = drive if drive.endswith(("\\", "/")) else drive + os.sep
-        ok = os.path.isdir(root) if drive else True
+        ok = _check_dir_timeout(root, 1.5)
         self._drive_state[drive] = (ok, now)
         return ok
 
@@ -161,14 +211,14 @@ class SearchEngine:
 
     def maybe_reload(self) -> bool:
         now = time.time()
-        if now - self._checked < 3:
+        if now - self._checked < 2:
             return False
         self._checked = now
         if self._files_stamp() != self._stamp:
             try:
                 self.load_indexes()
                 return True
-            except Exception as e:  # đang ghi dở -> lần sau thử lại
+            except Exception as e:
                 self.log(f"Chưa nạp lại được index: {e}")
         return False
 
@@ -179,15 +229,21 @@ class SearchEngine:
         from .config import DEFAULT_CLIP_MODEL, DEFAULT_CLIP_PRETRAINED
         return DEFAULT_CLIP_MODEL, DEFAULT_CLIP_PRETRAINED
 
-    def ensure_models(self) -> None:
+    def ensure_models(self, need_detector: Optional[bool] = None) -> None:
         from .models import ClipEmbedder, Detector
 
         with self.lock:
+            m, p = self.model_info()
+            if self.embedder is not None:
+                em = getattr(self.embedder, "model_name", None)
+                ep = getattr(self.embedder, "pretrained", None)
+                if em and (em, ep) != (m, p):
+                    self.embedder = None
             if self.embedder is None:
-                m, p = self.model_info()
                 self.embedder = ClipEmbedder(m, p, self.device, self.log)
-            if self.detector is None and self.o is not None:
-                meta = self.o.store.meta
+            want_det = (self.o is not None) if need_detector is None else bool(need_detector)
+            if self.detector is None and want_det:
+                meta = self.o.store.meta if self.o else {}
                 try:
                     self.detector = Detector(self.device, float(meta.get("det_conf", 0.25)),
                                              float(meta.get("det_iou", 0.45)),
@@ -212,76 +268,196 @@ class SearchEngine:
             m.append(OBJECT_MODE)
         return m
 
+    def status(self) -> dict:
+        self.maybe_reload()
+        model, pretrained = self.model_info()
+        labels = [lbl for lbl, _ in (self.o.labels if self.o else [])]
+        return {
+            "index_dir": str(self.root),
+            "modes": self.modes(),
+            "drives": self.drives,
+            "labels": labels,
+            "global_count": self.g.ntotal if self.g else 0,
+            "objects_count": self.o.ntotal if self.o else 0,
+            "model": model,
+            "pretrained": pretrained,
+        }
+
     # ---------------- query ----------------
-    def query_vector(self, image, text: str, mode: str) -> Tuple[Optional[np.ndarray], str]:
+    def detect_query(self, image) -> dict:
         from .imaging import prepare_query
 
-        vecs = []
+        self.ensure_models(need_detector=True)
+        img = prepare_query(image)
+        w, h = img.size
+        boxes_out = []
+        if self.detector:
+            boxes = self.detector.detect([img])[0]
+            boxes = sorted(boxes, key=lambda b: (b[2] - b[0]) * (b[3] - b[1]) * b[5], reverse=True)
+            for idx, (x1, y1, x2, y2, label, conf) in enumerate(boxes):
+                if x2 - x1 < 8 or y2 - y1 < 8:
+                    continue
+                boxes_out.append({
+                    "index": idx,
+                    "box": [int(x1), int(y1), int(x2), int(y2)],
+                    "norm": [round(x1 / max(w, 1), 4), round(y1 / max(h, 1), 4),
+                             round(x2 / max(w, 1), 4), round(y2 / max(h, 1), 4)],
+                    "label": label,
+                    "conf": round(float(conf), 3),
+                })
+        return {"width": w, "height": h, "boxes": boxes_out}
+
+    def _embed_prompts(self, text: str) -> Optional[np.ndarray]:
+        from .models import format_text_prompts
+
+        model_name = getattr(self.embedder, "model_name", None) or self.model_info()[0]
+        prompts = format_text_prompts(text, model_name)
+        if not prompts:
+            return None
+        vecs = self.embedder.embed_text(prompts)
+        v = np.mean(vecs, axis=0)
+        n = float(np.linalg.norm(v))
+        return (v / max(n, 1e-6)).astype("float32")
+
+    def query_vector(self, image, text: str, mode: str,
+                     negative_text: str = "", text_weight: float = 0.5,
+                     crop_box: Optional[Sequence[float]] = None,
+                     box_index: Optional[int] = None) -> Tuple[Optional[np.ndarray], str]:
+        from .imaging import prepare_query
+
+        img_vec = None
+        txt_vec = None
         note = ""
         if image is not None:
             img = prepare_query(image)
+            w, h = img.size
             target = img
-            if mode == OBJECT_MODE and self.detector:
+            if crop_box and len(crop_box) == 4:
+                x1, y1, x2, y2 = [float(v) for v in crop_box]
+                if max(abs(x1), abs(y1), abs(x2), abs(y2)) <= 1.05:
+                    x1, y1, x2, y2 = x1 * w, y1 * h, x2 * w, y2 * h
+                cx1, cy1 = max(0, min(w - 1, int(round(min(x1, x2))))), max(0, min(h - 1, int(round(min(y1, y2)))))
+                cx2, cy2 = max(0, min(w, int(round(max(x1, x2))))), max(0, min(h, int(round(max(y1, y2)))))
+                if cx2 - cx1 >= 8 and cy2 - cy1 >= 8:
+                    target = img.crop((cx1, cy1, cx2, cy2))
+                    note = f"Tìm theo vùng đã khoanh ({cx2 - cx1}×{cy2 - cy1}px)"
+            elif mode == OBJECT_MODE and self.detector:
                 boxes = self.detector.detect([img])[0]
                 if boxes:
-                    # Vật thể nổi bật nhất: diện tích x độ tin cậy.
-                    x1, y1, x2, y2, label, conf = max(
-                        boxes, key=lambda b: (b[2] - b[0]) * (b[3] - b[1]) * b[5])
+                    boxes = sorted(boxes, key=lambda b: (b[2] - b[0]) * (b[3] - b[1]) * b[5], reverse=True)
+                    chosen = boxes[box_index] if (box_index is not None and 0 <= box_index < len(boxes)) else boxes[0]
+                    x1, y1, x2, y2, label, conf = chosen
                     if x2 - x1 >= 8 and y2 - y1 >= 8:
                         target = img.crop((int(x1), int(y1), int(x2), int(y2)))
                         note = f"Vật thể trong ảnh mẫu: **{label}** ({conf:.0%})"
                 if target is img:
                     note = "Không phát hiện vật thể trong ảnh mẫu → dùng toàn ảnh"
-            vecs.append(self.embedder.embed_images([target])[0])
+            img_vec = self.embedder.embed_images([target])[0]
+
         text = (text or "").strip()
         if text:
-            t = self.embedder.embed_text([f"a photo of {text}"])[0]
-            vecs.append(t)
-        if not vecs:
+            txt_vec = self._embed_prompts(text)
+
+        if img_vec is None and txt_vec is None:
             return None, ""
-        q = np.sum(vecs, axis=0)
-        q = q / max(np.linalg.norm(q), 1e-6)
+        if img_vec is not None and txt_vec is not None:
+            wt = max(0.05, min(0.95, float(text_weight)))
+            q = (1.0 - wt) * img_vec + wt * txt_vec
+        else:
+            q = img_vec if img_vec is not None else txt_vec
+
+        neg = (negative_text or "").strip()
+        if neg:
+            neg_vec = self._embed_prompts(neg)
+            if neg_vec is not None:
+                q = q - 0.35 * neg_vec
+
+        q = q / max(float(np.linalg.norm(q)), 1e-6)
         return q.astype("float32")[None, :], note
 
-    def search(self, image, text: str, mode: str, selected_drives: Sequence[str], k: int,
-               dedupe: bool, thr: int) -> Tuple[List[Hit], str]:
+    def search(self, image, text: str, mode: str, selected_drives: Optional[Sequence[str]], k: int,
+               dedupe: bool, thr: int, *,
+               negative_text: str = "", text_weight: float = 0.5,
+               folder_prefix: str = "", label_filter: str = "",
+               min_score: float = 0.0,
+               crop_box: Optional[Sequence[float]] = None,
+               box_index: Optional[int] = None) -> Tuple[List[Hit], str]:
         self.maybe_reload()
         self.ensure_models()
         li = self.g if mode == GLOBAL_MODE else self.o
         if li is None or not li.ntotal:
             return [], "⚠️ Chưa có index cho chế độ này. Hãy chạy index trước."
-        q, note = self.query_vector(image, text, mode)
+        q, note = self.query_vector(
+            image, text, mode,
+            negative_text=negative_text,
+            text_weight=text_weight,
+            crop_box=crop_box,
+            box_index=box_index,
+        )
         if q is None:
             return [], "⚠️ Hãy tải ảnh mẫu hoặc nhập mô tả."
-        selected = set(condense_drives(selected_drives or []))
+        drives_input = self.drives if selected_drives is None else selected_drives
+        selected = set(condense_drives(drives_input or []))
         if not selected:
-            return [], "⚠️ Chưa chọn phân vùng nào."
+            return [], "⚠️ Chưa chọn nguồn / phân vùng nào."
         allowed = li.allowed_ids(selected)
         limit = li.ntotal if allowed is None else len(allowed)
+
+        folder_q = (folder_prefix or "").strip().lower().replace("/", "\\")
+        label_q = (label_filter or "").strip().lower()
+        min_sc = float(min_score or 0.0)
 
         hits: List[Hit] = []
         seen_paths = set()
         offline = set()
-        fetch = max(k * (6 if mode == OBJECT_MODE else 3), 64)
+        fetch = max(k * (8 if (mode == OBJECT_MODE or folder_q or label_q) else 3), 64)
         examined = 0
         while True:
             D, I = li.search(q, min(fetch, limit), allowed)
+            stop_score = False
             for sc, idx in zip(D[examined:], I[examined:]):
+                score = float(sc)
+                if min_sc > 0 and score < min_sc:
+                    stop_score = True
+                    break
                 rec = li.store.records[int(idx)]
                 if not rec or not rec.get("path"):
                     continue
                 path = rec["path"]
+                is_gd = is_gdrive_path(path)
+                if label_q and str(rec.get("label", "")).lower() != label_q:
+                    continue
+                if folder_q:
+                    hay = (str(rec.get("folder") or "") + " " + path).lower().replace("/", "\\")
+                    if folder_q not in hay:
+                        continue
                 key = os.path.normcase(path)
                 if key in seen_paths:
                     continue  # object mode: giữ box điểm cao nhất của mỗi ảnh
                 drive = li.drives[int(idx)]
-                if not self.drive_online(drive):
-                    offline.add(drive)
-                    continue
-                if not os.path.exists(long_path(path)):
-                    continue
-                h = Hit(int(idx), float(sc), path, li.drives[int(idx)], rec.get("box"),
-                        rec.get("label", ""), rec.get("phash", ""))
+                if not is_gd:
+                    if not self.drive_online(drive):
+                        offline.add(drive)
+                        continue
+                    if not os.path.exists(long_path(path)):
+                        continue
+                h = Hit(
+                    idx=int(idx),
+                    score=score,
+                    path=path,
+                    drive=drive,
+                    box=rec.get("box"),
+                    wh=rec.get("wh"),
+                    label=rec.get("label", ""),
+                    phash=rec.get("phash", ""),
+                    name=rec.get("name") or (path.rsplit("/", 1)[-1] if is_gd else Path(path).name),
+                    folder=rec.get("folder") or ("" if is_gd else str(Path(path).parent)),
+                    conf=float(rec.get("conf") or 0.0),
+                    mtime=int(rec.get("mtime") or 0),
+                    size=int(rec.get("size") or 0),
+                    web_url=rec.get("web_url") or "",
+                    is_gdrive=is_gd,
+                )
                 if dedupe and mode == GLOBAL_MODE and h.phash and any(
                         hamming(h.phash, o.phash) <= thr for o in hits):
                     continue
@@ -290,10 +466,10 @@ class SearchEngine:
                 if len(hits) >= k:
                     break
             examined = len(I)
-            if len(hits) >= k or fetch >= limit or examined < min(fetch, limit):
+            if stop_score or len(hits) >= k or fetch >= limit or examined < min(fetch, limit):
                 break
             fetch = min(fetch * 4, limit)
-        scope = "tất cả phân vùng" if allowed is None else f"{len(selected)} phân vùng"
+        scope = "tất cả nguồn" if allowed is None else f"{len(selected)} nguồn"
         msg = f"✅ {len(hits)} kết quả ({scope})"
         if offline:
             msg += "\n\n⚠️ Không truy cập được: " + ", ".join(sorted(offline))
@@ -301,11 +477,13 @@ class SearchEngine:
 
 
 # ---------------------------------------------------------------------------
-# UI
+# OS file actions
 # ---------------------------------------------------------------------------
 def open_in_explorer(path: str) -> str:
     if not path:
         return "⚠️ Chưa chọn ảnh."
+    if is_gdrive_path(path):
+        return "☁ Ảnh nằm trên Google Drive — dùng nút Mở trên Drive."
     p = Path(path)
     if not os.path.exists(long_path(path)):
         return f"⚠️ File không còn tồn tại: `{p}`"
@@ -322,8 +500,12 @@ def open_in_explorer(path: str) -> str:
 
 
 def open_file(path: str) -> str:
-    if not path or not os.path.exists(long_path(path)):
-        return "⚠️ Chưa chọn ảnh hoặc file không còn tồn tại."
+    if not path:
+        return "⚠️ Chưa chọn ảnh."
+    if is_gdrive_path(path):
+        return "☁ Ảnh nằm trên Google Drive — dùng nút Mở trên Drive."
+    if not os.path.exists(long_path(path)):
+        return "⚠️ File không còn tồn tại."
     try:
         if os.name == "nt":
             os.startfile(path)  # type: ignore[attr-defined]
@@ -332,98 +514,6 @@ def open_file(path: str) -> str:
         return f"🖼️ Đã mở `{Path(path).name}`"
     except OSError as e:
         return f"❌ Không mở được file: {e}"
-
-
-CSS = """
-#results .caption-label {white-space: normal !important; font-size: 12px}
-footer {display: none !important}
-"""
-
-
-def build_ui(engine: SearchEngine, default_topk: int = 24):
-    import gradio as gr
-
-    from .imaging import load_image, load_preview
-
-    modes = engine.modes() or [GLOBAL_MODE]
-    drives = engine.drives
-
-    with gr.Blocks(title=APP_DISPLAY_NAME, css=CSS, analytics_enabled=False) as demo:
-        gr.Markdown(f"## 🔍 {APP_DISPLAY_NAME}")
-        hits_state = gr.State([])
-        with gr.Row():
-            with gr.Column(scale=1, min_width=320):
-                img_in = gr.Image(label="Ảnh mẫu (kéo thả / dán Ctrl+V)", type="pil",
-                                  sources=["upload", "clipboard"], height=260)
-                txt_in = gr.Textbox(label="Hoặc mô tả bằng chữ (tiếng Anh cho kết quả tốt nhất)",
-                                    placeholder="vd: red car, cat on sofa, logo...", lines=1)
-                mode = gr.Radio(choices=modes, value=modes[0], label="Chế độ tìm")
-                with gr.Accordion("Phân vùng / ổ đĩa", open=len(drives) > 1):
-                    drive_filter = gr.CheckboxGroup(choices=drives, value=drives, label=None,
-                                                    show_label=False)
-                topk = gr.Slider(1, 120, value=default_topk, step=1, label="Số kết quả")
-                with gr.Row():
-                    dup_chk = gr.Checkbox(value=True, label="Ẩn ảnh gần trùng nhau")
-                    dup_thr = gr.Slider(0, 16, value=4, step=1, label="Độ giống (Hamming ≤)")
-                btn = gr.Button("🔍 Tìm ảnh", variant="primary")
-                status = gr.Markdown("")
-            with gr.Column(scale=3):
-                gallery = gr.Gallery(label="Kết quả", columns=6, height=620, preview=False,
-                                     object_fit="contain", elem_id="results", allow_preview=True)
-                with gr.Row():
-                    sel = gr.Textbox(label="Ảnh đang chọn", interactive=False, scale=4)
-                    btn_open_dir = gr.Button("📂 Mở thư mục", scale=1)
-                    btn_open = gr.Button("🖼️ Mở ảnh", scale=1)
-                    btn_more = gr.Button("🔁 Tìm ảnh giống ảnh này", scale=1)
-                action_msg = gr.Markdown("")
-
-        def do_search(image, text, m, ds, k, dd, thr):
-            try:
-                hits, msg = engine.search(image, text, m, ds, int(k), bool(dd), int(thr))
-            except Exception as e:
-                return [], [], "", f"❌ Lỗi: {e}"
-            def preview(h):
-                try:
-                    return load_preview(h.path, h.box if m == OBJECT_MODE else None)
-                except Exception:
-                    return None
-
-            with ThreadPoolExecutor(max_workers=8) as pool:
-                previews = list(pool.map(preview, hits))
-            items, shown = [], []
-            for h, im in zip(hits, previews):
-                if im is None:
-                    continue
-                cap = f"{h.score:.3f} · {Path(h.path).name}"
-                if h.label:
-                    cap += f" · {h.label}"
-                items.append((im, cap))
-                shown.append(h.path)
-            return items, shown, (shown[0] if shown else ""), msg
-
-        inputs = [img_in, txt_in, mode, drive_filter, topk, dup_chk, dup_thr]
-        outputs = [gallery, hits_state, sel, status]
-        btn.click(do_search, inputs, outputs)
-        txt_in.submit(do_search, inputs, outputs)
-        img_in.upload(do_search, inputs, outputs)
-
-        def on_select(evt: gr.SelectData, hp):
-            if evt.index is not None and 0 <= evt.index < len(hp):
-                return hp[evt.index]
-            return gr.update()
-
-        gallery.select(on_select, [hits_state], [sel])
-        btn_open_dir.click(open_in_explorer, [sel], [action_msg])
-        btn_open.click(open_file, [sel], [action_msg])
-
-        def use_as_query(path):
-            if not path or not os.path.exists(long_path(path)):
-                return gr.update(), "⚠️ Chưa chọn ảnh."
-            img, _ = load_image(path)
-            return img, ""
-
-        btn_more.click(use_as_query, [sel], [img_in, action_msg]).then(do_search, inputs, outputs)
-    return demo
 
 
 def main(argv: Optional[List[str]] = None) -> int:
@@ -437,38 +527,15 @@ def main(argv: Optional[List[str]] = None) -> int:
     ap.add_argument("--open-browser", action="store_true")
     a = ap.parse_args(argv)
 
-    root = Path(a.index).expanduser()
-    engine = SearchEngine(root, a.device, lambda m: print(m, flush=True))
-    if not engine.modes():
-        print("@@FAILED no_index", flush=True)
-        print(f"Không tìm thấy index trong {root}. Hãy chạy index trước.", flush=True)
-        return 2
-    try:
-        engine.ensure_models()
-    except Exception as e:
-        print(f"LỖI: {e}", flush=True)
-        print("@@FAILED model", flush=True)
-        return 4
-    demo = build_ui(engine, a.topk)
-    icon = paths.bundle_dir() / "assets" / "icon.png"
-    try:
-        demo.queue(default_concurrency_limit=2).launch(
-            server_name="127.0.0.1",  # chỉ máy này: không cần mở firewall (cần Admin)
-            server_port=a.port,
-            inbrowser=a.open_browser,
-            share=False,
-            show_api=False,
-            quiet=True,
-            favicon_path=str(icon) if icon.exists() else None,
-            prevent_thread_lock=True,
-        )
-    except OSError as e:
-        print(f"Không mở được cổng {a.port}: {e}", flush=True)
-        print("@@FAILED port_busy", flush=True)
-        return 3
-    print(f"@@READY http://127.0.0.1:{a.port}", flush=True)
-    demo.block_thread()
-    return 0
+    from .server import run_standalone
+
+    return run_standalone(
+        index_root=Path(a.index).expanduser(),
+        device=a.device,
+        topk=a.topk,
+        port=a.port,
+        open_browser=a.open_browser,
+    )
 
 
 if __name__ == "__main__":

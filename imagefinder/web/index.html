@@ -1,0 +1,674 @@
+<!doctype html>
+<html lang="vi" data-theme="dark">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Yet Another Image Finder</title>
+  <link rel="icon" type="image/png" href="/assets/icon.png" />
+  <link rel="stylesheet" href="/static/app.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <!-- Sidebar -->
+    <aside class="sidebar">
+      <div class="brand">
+        <img src="/assets/icon.png" alt="Logo" class="brand-logo" onerror="this.style.display='none'" />
+        <div>
+          <div class="brand-name">Yet Another Image Finder</div>
+          <div class="brand-ver" id="brand-ver">v3.0.0</div>
+        </div>
+      </div>
+
+      <nav class="nav">
+        <button class="nav-item active" data-tab="search">
+          <span class="nav-ico">⌕</span><span>Tìm kiếm</span>
+        </button>
+        <button class="nav-item" data-tab="library">
+          <span class="nav-ico">▤</span><span>Thư viện & Nguồn</span>
+        </button>
+        <button class="nav-item" data-tab="maintenance">
+          <span class="nav-ico">⚙</span><span>Bảo trì index</span>
+        </button>
+        <button class="nav-item" data-tab="settings">
+          <span class="nav-ico">◈</span><span>Cài đặt & Model</span>
+        </button>
+        <button class="nav-item" data-tab="logs">
+          <span class="nav-ico">⌘</span><span>Nhật ký</span>
+        </button>
+      </nav>
+
+      <div class="sidebar-footer">
+        <div class="index-pill">
+          <div class="pill-row">
+            <span class="pill-label">Toàn ảnh</span>
+            <span class="pill-val" id="sb-global">0</span>
+          </div>
+          <div class="pill-row">
+            <span class="pill-label">Vật thể</span>
+            <span class="pill-val" id="sb-objects">0</span>
+          </div>
+          <div class="pill-model" id="sb-model">ViT-B-32</div>
+        </div>
+        <button class="btn-ghost btn-sm full-w" id="btn-theme" title="Đổi giao diện Sáng / Tối">
+          ◐ Đổi giao diện
+        </button>
+      </div>
+    </aside>
+
+    <!-- Main Workspace -->
+    <main class="workspace">
+      <!-- TAB: SEARCH -->
+      <section class="tab-panel active" id="tab-search">
+        <div class="search-layout">
+          <!-- Query Column -->
+          <div class="query-pane">
+            <div class="pane-head">
+              <h2>Truy vấn tìm kiếm</h2>
+              <button class="btn-ghost btn-xs" id="btn-clear-query">Xoá</button>
+            </div>
+
+            <!-- Query Image + Interactive Crop/Box Canvas -->
+            <div class="dropzone" id="dropzone" tabindex="0">
+              <input type="file" id="file-input" accept="image/*" hidden />
+              <div class="dropzone-empty" id="dropzone-empty">
+                <div class="drop-icon">🖼</div>
+                <div class="drop-title">Kéo thả ảnh, dán <b>Ctrl+V</b></div>
+                <div class="drop-sub">hoặc bấm để chọn ảnh mẫu</div>
+              </div>
+              <div class="query-canvas-wrap hidden" id="query-canvas-wrap">
+                <canvas id="query-canvas"></canvas>
+                <div class="canvas-tools">
+                  <span class="canvas-hint" id="canvas-hint">Kéo chuột để khoanh vùng · Click khung để chọn vật thể</span>
+                  <div class="canvas-btns">
+                    <button class="btn-ghost btn-xs hidden" id="btn-clear-crop">Bỏ vùng chọn</button>
+                    <button class="btn-ghost btn-xs" id="btn-remove-img">✕ Bỏ ảnh</button>
+                  </div>
+                </div>
+                <div class="detected-chips" id="detected-chips"></div>
+              </div>
+            </div>
+
+            <!-- Text Query -->
+            <div class="field-group">
+              <div class="field-label-row">
+                <label for="txt-query">Mô tả bằng chữ</label>
+                <span class="lang-badge" id="lang-badge">EN</span>
+              </div>
+              <input type="text" id="txt-query" class="input" placeholder="vd: mèo ngồi trên sofa, red car, hoá đơn..." />
+            </div>
+
+            <div class="field-group">
+              <label for="txt-negative">Loại trừ (Negative prompt)</label>
+              <input type="text" id="txt-negative" class="input input-sm" placeholder="vd: chữ, mờ, người, watermark..." />
+            </div>
+
+            <div class="field-group hidden" id="weight-group">
+              <div class="field-label-row">
+                <label for="rng-weight">Cân bằng Ảnh ↔ Chữ</label>
+                <span class="mono-val" id="val-weight">50%</span>
+              </div>
+              <input type="range" id="rng-weight" min="0.1" max="0.9" step="0.05" value="0.5" />
+            </div>
+
+            <!-- Mode -->
+            <div class="field-group">
+              <label>Chế độ tìm</label>
+              <div class="segmented" id="mode-seg">
+                <button type="button" class="seg-btn active" data-mode="Toàn ảnh">Toàn ảnh</button>
+                <button type="button" class="seg-btn" data-mode="Theo vật thể (YOLO)">Theo vật thể</button>
+              </div>
+            </div>
+
+            <!-- Filters -->
+            <details class="filter-box" open>
+              <summary>Bộ lọc & Nguồn</summary>
+              <div class="filter-body">
+                <div class="field-group">
+                  <div class="field-label-row">
+                    <label>Nguồn / Phân vùng</label>
+                    <button type="button" class="btn-link" id="btn-all-drives">Chọn hết</button>
+                  </div>
+                  <div class="drive-chips" id="drive-chips">
+                    <span class="muted">Chưa có index</span>
+                  </div>
+                </div>
+
+                <div class="field-group">
+                  <label for="flt-folder">Lọc thư mục con</label>
+                  <input type="text" id="flt-folder" class="input input-sm" placeholder="vd: DaLat hoặc 2025\Wedding" />
+                </div>
+
+                <div class="field-group" id="flt-label-group">
+                  <label for="flt-label">Nhãn vật thể (YOLO)</label>
+                  <select id="flt-label" class="input input-sm">
+                    <option value="">Tất cả vật thể</option>
+                  </select>
+                </div>
+
+                <div class="field-group">
+                  <div class="field-label-row">
+                    <label for="rng-minscore">Độ khớp tối thiểu</label>
+                    <span class="mono-val" id="val-minscore">0%</span>
+                  </div>
+                  <input type="range" id="rng-minscore" min="0" max="0.5" step="0.02" value="0" />
+                </div>
+
+                <div class="field-group">
+                  <div class="field-label-row">
+                    <label for="rng-topk">Số kết quả</label>
+                    <span class="mono-val" id="val-topk">24</span>
+                  </div>
+                  <input type="range" id="rng-topk" min="6" max="120" step="6" value="24" />
+                </div>
+
+                <div class="inline-check">
+                  <label class="checkbox">
+                    <input type="checkbox" id="chk-dedupe" checked />
+                    <span>Ẩn ảnh gần trùng</span>
+                  </label>
+                  <span class="mono-val">Hamming ≤ <span id="val-thr">4</span></span>
+                </div>
+                <input type="range" id="rng-thr" min="0" max="16" step="1" value="4" />
+              </div>
+            </details>
+
+            <button class="btn-primary full-w" id="btn-search">
+              ⌕ Tìm ảnh
+            </button>
+          </div>
+
+          <!-- Results Area -->
+          <div class="results-pane">
+            <div class="results-toolbar">
+              <div class="results-status" id="search-status">Sẵn sàng tìm kiếm.</div>
+              <div class="toolbar-actions">
+                <label class="checkbox checkbox-sm">
+                  <input type="checkbox" id="chk-show-boxes" checked />
+                  <span>Khung vật thể</span>
+                </label>
+                <div class="density-seg">
+                  <button type="button" class="dens-btn" data-size="sm" title="Lưới nhỏ">▦</button>
+                  <button type="button" class="dens-btn active" data-size="md" title="Lưới vừa">⊞</button>
+                  <button type="button" class="dens-btn" data-size="lg" title="Lưới lớn">▣</button>
+                </div>
+              </div>
+            </div>
+
+            <div class="results-grid size-md" id="results-grid">
+              <div class="empty-state" id="results-empty">
+                <div class="empty-art">✦</div>
+                <h3>Tìm mọi khoảnh khắc trong thư viện của bạn</h3>
+                <p>Nhập mô tả, kéo thả ảnh hoặc dán từ clipboard (Ctrl+V). Hỗ trợ tìm trên máy, NAS SMB và Google Drive.</p>
+              </div>
+            </div>
+          </div>
+
+          <!-- Inspector Drawer -->
+          <aside class="inspector hidden" id="inspector">
+            <div class="inspector-head">
+              <span class="inspector-title">Chi tiết ảnh</span>
+              <button class="btn-ghost btn-xs" id="btn-close-inspector">✕</button>
+            </div>
+            <div class="inspector-preview" id="insp-preview-wrap">
+              <img id="insp-img" alt="Preview" />
+              <div class="box-overlay hidden" id="insp-box"></div>
+            </div>
+            <div class="inspector-meta">
+              <div class="insp-name" id="insp-name">—</div>
+              <div class="insp-score" id="insp-score">—</div>
+              <div class="insp-kv"><span>Nguồn</span><span id="insp-drive">—</span></div>
+              <div class="insp-kv"><span>Thư mục</span><span id="insp-folder" class="wrap-anywhere">—</span></div>
+              <div class="insp-kv" id="insp-label-row"><span>Vật thể</span><span id="insp-label">—</span></div>
+              <div class="insp-kv"><span>Đường dẫn</span><span id="insp-path" class="mono-small wrap-anywhere">—</span></div>
+            </div>
+            <div class="inspector-actions">
+              <button class="btn-primary btn-sm" id="btn-insp-open">🖼 Mở ảnh</button>
+              <button class="btn-secondary btn-sm" id="btn-insp-folder">📂 Mở thư mục</button>
+              <button class="btn-secondary btn-sm" id="btn-insp-similar">🔁 Tìm ảnh giống</button>
+              <button class="btn-ghost btn-sm" id="btn-insp-copy">📋 Copy đường dẫn</button>
+              <button class="btn-ghost btn-sm" id="btn-insp-zoom">⤢ Phóng to</button>
+            </div>
+          </aside>
+        </div>
+      </section>
+
+      <!-- TAB: LIBRARY -->
+      <section class="tab-panel" id="tab-library">
+        <div class="page-wrap">
+          <header class="page-header">
+            <div>
+              <h1>Thư viện & Nguồn ảnh</h1>
+              <p>Quản lý thư mục cục bộ, ổ mạng NAS (SMB), thư mục đồng bộ và Google Drive API.</p>
+            </div>
+            <div class="header-actions">
+              <button class="btn-primary" id="btn-start-index">▶ Cập nhật index</button>
+              <button class="btn-danger hidden" id="btn-stop-index">■ Dừng</button>
+            </div>
+          </header>
+
+          <div class="card">
+            <div class="card-head">
+              <h3>1. Danh sách thư mục / nguồn ảnh</h3>
+              <div class="btn-row">
+                <button class="btn-secondary btn-sm" id="btn-add-folder">➕ Thêm thư mục…</button>
+                <button class="btn-secondary btn-sm" id="btn-add-smb">🌐 Ổ mạng SMB…</button>
+                <button class="btn-secondary btn-sm" id="btn-add-cloud-local">☁ Cloud đồng bộ</button>
+                <button class="btn-accent btn-sm" id="btn-open-gdrive">🔗 Google Drive API</button>
+                <button class="btn-ghost btn-sm" id="btn-open-legacy">📦 Nhập bản cũ…</button>
+              </div>
+            </div>
+
+            <ul class="root-list" id="root-list">
+              <li class="root-empty">Chưa có thư mục ảnh nào. Hãy bấm “Thêm thư mục…” hoặc “Google Drive API”.</li>
+            </ul>
+
+            <!-- Local cloud suggestions dropdown -->
+            <div class="subpanel hidden" id="local-cloud-panel">
+              <div class="subpanel-head">
+                <strong>Thư mục đồng bộ phát hiện trên máy</strong>
+                <button class="btn-ghost btn-xs" id="btn-close-local-cloud">✕</button>
+              </div>
+              <div id="local-cloud-list" class="cloud-list">Đang dò…</div>
+            </div>
+          </div>
+
+          <div class="card">
+            <h3>2. Tuỳ chọn tạo index</h3>
+            <div class="form-grid">
+              <div class="field-group span-2">
+                <label for="lib-index-dir">Thư mục lưu index</label>
+                <div class="input-with-btn">
+                  <input type="text" id="lib-index-dir" class="input" />
+                  <button class="btn-secondary btn-sm" id="btn-pick-index-dir">Chọn…</button>
+                </div>
+              </div>
+              <div class="field-group">
+                <label for="lib-scan-mode">Chế độ index</label>
+                <select id="lib-scan-mode" class="input">
+                  <option value="both">Cả hai (Toàn ảnh + Vật thể YOLO)</option>
+                  <option value="global">Chỉ toàn ảnh (nhanh)</option>
+                  <option value="object">Chỉ vật thể (YOLO)</option>
+                </select>
+              </div>
+              <div class="field-group align-end">
+                <label class="checkbox">
+                  <input type="checkbox" id="lib-prune" checked />
+                  <span>Gỡ khỏi index ảnh đã bị xoá / di chuyển</span>
+                </label>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- TAB: MAINTENANCE -->
+      <section class="tab-panel" id="tab-maintenance">
+        <div class="page-wrap">
+          <header class="page-header">
+            <div>
+              <h1>Bảo trì index & Cache</h1>
+              <p>Kiểm tra tính nhất quán giữa FAISS và metadata, sửa lỗi index cũ, dọn cache thumbnail.</p>
+            </div>
+            <button class="btn-secondary btn-sm" id="btn-open-index-dir">📂 Mở thư mục index</button>
+          </header>
+
+          <div class="stats-row">
+            <div class="stat-card">
+              <div class="stat-lbl">Ảnh toàn cục</div>
+              <div class="stat-num" id="mnt-global">0</div>
+            </div>
+            <div class="stat-card">
+              <div class="stat-lbl">Vật thể YOLO</div>
+              <div class="stat-num" id="mnt-objects">0</div>
+            </div>
+            <div class="stat-card">
+              <div class="stat-lbl">Model hiện tại</div>
+              <div class="stat-num stat-sm" id="mnt-model">—</div>
+            </div>
+            <div class="stat-card">
+              <div class="stat-lbl">Cache thumbnail</div>
+              <div class="stat-num stat-sm" id="mnt-cache">0 MB</div>
+            </div>
+          </div>
+
+          <div class="card">
+            <h3>Công cụ kiểm tra & sửa</h3>
+            <div class="maint-actions">
+              <div class="maint-row">
+                <button class="btn-secondary" id="btn-doc-check">Kiểm tra nhanh</button>
+                <span>Đếm vector & metadata, phát hiện lệch hoặc chunk cũ.</span>
+              </div>
+              <div class="maint-row">
+                <button class="btn-secondary" id="btn-doc-repair">Sửa index</button>
+                <div class="maint-desc">
+                  <span>Sao lưu rồi sửa lệch, dòng hỏng, trùng lặp, chuẩn hoá ổ đĩa.</span>
+                  <label class="checkbox checkbox-sm">
+                    <input type="checkbox" id="chk-prune-repair" />
+                    <span>Gỡ luôn ảnh không còn tồn tại trên đĩa</span>
+                  </label>
+                </div>
+              </div>
+              <div class="maint-row">
+                <button class="btn-secondary" id="btn-doc-verify">Kiểm tra sâu & sửa</button>
+                <span>Embed lại mẫu ngẫu nhiên để phát hiện index bị lệch nội dung (tốn vài phút).</span>
+              </div>
+              <div class="maint-row">
+                <button class="btn-ghost" id="btn-clear-cache">Dọn cache thumbnail</button>
+                <span>Xoá file ảnh thu nhỏ WebP đệm trên đĩa (không ảnh hưởng index).</span>
+              </div>
+            </div>
+          </div>
+
+          <div class="card">
+            <h3>Đổi tiền tố đường dẫn (Remap)</h3>
+            <p class="muted">Dùng khi bạn chuyển thư mục ảnh sang ổ khác hoặc từ <code>Z:\</code> sang <code>\\nas\photos</code> mà không muốn index lại.</p>
+            <div class="form-grid">
+              <div class="field-group">
+                <label for="remap-from">Đường dẫn cũ</label>
+                <input type="text" id="remap-from" class="input" placeholder="vd: Z:\" />
+              </div>
+              <div class="field-group">
+                <label for="remap-to">Đường dẫn mới</label>
+                <input type="text" id="remap-to" class="input" placeholder="vd: \\nas\photos" />
+              </div>
+            </div>
+            <button class="btn-secondary btn-sm" id="btn-doc-remap">Đổi đường dẫn</button>
+          </div>
+        </div>
+      </section>
+
+      <!-- TAB: SETTINGS -->
+      <section class="tab-panel" id="tab-settings">
+        <div class="page-wrap">
+          <header class="page-header">
+            <div>
+              <h1>Cài đặt & Model AI</h1>
+              <p>Chọn mô hình tìm kiếm (hỗ trợ tiếng Việt), phần cứng xử lý và khởi động cùng Windows.</p>
+            </div>
+            <div class="header-actions">
+              <button class="btn-ghost btn-sm" id="btn-open-data-dir">📂 Thư mục dữ liệu</button>
+              <button class="btn-ghost btn-sm" id="btn-reset-settings">Khôi phục mặc định</button>
+              <button class="btn-primary" id="btn-save-settings">💾 Lưu cài đặt</button>
+            </div>
+          </header>
+
+          <div class="card">
+            <h3>Model nhận diện ngữ nghĩa</h3>
+            <p class="muted">Đổi sang model tiếng Việt (SigLIP 2 / XLM-R) cần dùng thư mục index mới hoặc tạo lại index cũ.</p>
+            <div class="model-grid" id="model-grid"></div>
+            <div class="alert-warn hidden" id="model-mismatch-warn">
+              ⚠ Model đang chọn khác với model của thư mục index hiện tại (<span id="mismatch-detail"></span>). Hãy chọn thư mục index mới ở tab <b>Thư viện & Nguồn</b> trước khi cập nhật index.
+            </div>
+          </div>
+
+          <div class="card">
+            <h3>Hiệu năng & Nhận diện vật thể (YOLO)</h3>
+            <div class="form-grid cols-3">
+              <div class="field-group">
+                <label for="set-device">Thiết bị</label>
+                <select id="set-device" class="input">
+                  <option value="auto">Tự động (auto)</option>
+                  <option value="cpu">CPU</option>
+                  <option value="cuda">GPU NVIDIA (CUDA)</option>
+                </select>
+              </div>
+              <div class="field-group">
+                <label for="set-batch">Batch size</label>
+                <input type="number" id="set-batch" class="input" min="1" max="512" />
+              </div>
+              <div class="field-group">
+                <label for="set-workers">Luồng CPU (0 = tự động)</label>
+                <input type="number" id="set-workers" class="input" min="0" max="64" />
+              </div>
+              <div class="field-group">
+                <label for="set-conf">Độ tin cậy YOLO</label>
+                <input type="number" id="set-conf" class="input" min="0.05" max="0.95" step="0.05" />
+              </div>
+              <div class="field-group">
+                <label for="set-imgsz">Kích thước YOLO</label>
+                <select id="set-imgsz" class="input">
+                  <option value="480">480</option>
+                  <option value="640">640 (Cân bằng)</option>
+                  <option value="800">800</option>
+                  <option value="1024">1024 (Vật thể nhỏ)</option>
+                </select>
+              </div>
+              <div class="field-group">
+                <label for="set-port">Cổng cục bộ</label>
+                <input type="number" id="set-port" class="input" min="1024" max="65535" />
+              </div>
+              <div class="field-group">
+                <label for="set-net-workers">Luồng đọc ổ mạng</label>
+                <input type="number" id="set-net-workers" class="input" min="1" max="32" />
+              </div>
+              <div class="field-group">
+                <label for="set-gd-thumb">Cỡ ảnh Google Drive (px)</label>
+                <select id="set-gd-thumb" class="input">
+                  <option value="512">512px (Tiết kiệm)</option>
+                  <option value="1024">1024px (Khuyên dùng)</option>
+                  <option value="1600">1600px (Nét cao)</option>
+                </select>
+              </div>
+              <div class="field-group">
+                <label for="set-gd-workers">Luồng tải Google Drive</label>
+                <input type="number" id="set-gd-workers" class="input" min="1" max="16" />
+              </div>
+            </div>
+            <div class="field-group" style="margin-top:12px">
+              <label class="checkbox">
+                <input type="checkbox" id="set-download-cloud" />
+                <span>Cho phép tải file chỉ có trên mây (OneDrive Files On-Demand) khi index</span>
+              </label>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-head">
+              <h3>Khởi động cùng Windows & Khay hệ thống</h3>
+              <button class="btn-ghost btn-xs" id="btn-open-startup-apps">Mở Startup apps Windows</button>
+            </div>
+            <div class="startup-list">
+              <label class="checkbox">
+                <input type="checkbox" id="set-autostart" />
+                <span>Tự khởi động Yet Another Image Finder khi đăng nhập Windows (HKCU, không cần Admin)</span>
+              </label>
+              <div class="muted small" id="autostart-note"></div>
+              <label class="checkbox">
+                <input type="checkbox" id="set-start-min" />
+                <span>Chạy ẩn dưới khay hệ thống khi khởi động</span>
+              </label>
+              <label class="checkbox">
+                <input type="checkbox" id="set-auto-index" />
+                <span>Tự động cập nhật index ảnh mới sau 1 phút</span>
+              </label>
+              <label class="checkbox">
+                <input type="checkbox" id="set-min-tray" />
+                <span>Thu nhỏ xuống khay hệ thống khi bấm nút đóng (X)</span>
+              </label>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- TAB: LOGS -->
+      <section class="tab-panel" id="tab-logs">
+        <div class="page-wrap full-h">
+          <header class="page-header">
+            <div>
+              <h1>Nhật ký hoạt động</h1>
+              <p>Theo dõi tiến trình quét ảnh, kết nối mạng, Google Drive và bảo trì.</p>
+            </div>
+            <div class="header-actions">
+              <button class="btn-ghost btn-sm" id="btn-copy-logs">📋 Copy</button>
+              <button class="btn-ghost btn-sm" id="btn-clear-logs">Xoá nhật ký</button>
+            </div>
+          </header>
+          <pre class="log-console" id="log-console"></pre>
+        </div>
+      </section>
+
+      <!-- Live Floating Index Status Bar -->
+      <div class="job-bar hidden" id="job-bar">
+        <div class="job-bar-info">
+          <span class="pulse-dot"></span>
+          <span id="job-bar-msg">Đang xử lý…</span>
+        </div>
+        <div class="job-bar-track">
+          <div class="job-bar-fill" id="job-bar-fill"></div>
+        </div>
+        <button class="btn-danger btn-xs" id="btn-job-stop">■ Dừng</button>
+      </div>
+    </main>
+  </div>
+
+  <!-- MODAL: SMB NETWORK -->
+  <div class="modal-backdrop hidden" id="modal-smb">
+    <div class="modal">
+      <div class="modal-head">
+        <h3>Kết nối ổ mạng SMB / NAS</h3>
+        <button class="btn-ghost btn-xs modal-close">✕</button>
+      </div>
+      <div class="modal-body">
+        <div class="field-group">
+          <label for="smb-mapped">Chọn từ ổ đã map trên máy</label>
+          <select id="smb-mapped" class="input"><option value="">-- Nhập thủ công bên dưới --</option></select>
+        </div>
+        <div class="field-group">
+          <label for="smb-share">Đường dẫn UNC share</label>
+          <input type="text" id="smb-share" class="input" placeholder="\\nas\photos hoặc \\192.168.1.10\Anh" />
+        </div>
+        <div class="form-grid">
+          <div class="field-group">
+            <label for="smb-user">Tên đăng nhập (tuỳ chọn)</label>
+            <input type="text" id="smb-user" class="input" />
+          </div>
+          <div class="field-group">
+            <label for="smb-pass">Mật khẩu (tuỳ chọn)</label>
+            <input type="password" id="smb-pass" class="input" />
+          </div>
+        </div>
+        <label class="checkbox">
+          <input type="checkbox" id="smb-save-cred" checked />
+          <span>Lưu mật khẩu vào Windows Credential Manager (tự kết nối lại khi mở máy)</span>
+        </label>
+        <div id="smb-saved-wrap" class="saved-shares"></div>
+        <div class="modal-msg" id="smb-msg"></div>
+      </div>
+      <div class="modal-foot">
+        <button class="btn-ghost modal-close">Đóng</button>
+        <button class="btn-primary" id="btn-smb-connect">Kết nối & thêm</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- MODAL: GOOGLE DRIVE API -->
+  <div class="modal-backdrop hidden" id="modal-gdrive">
+    <div class="modal modal-lg">
+      <div class="modal-head">
+        <h3>Google Drive API (trực tiếp, không cần cài Drive for desktop)</h3>
+        <button class="btn-ghost btn-xs modal-close">✕</button>
+      </div>
+      <div class="modal-body">
+        <details class="gd-config-box" id="gd-client-details">
+          <summary>Cấu hình Google OAuth Client (<span id="gd-client-badge">Chưa cấu hình</span>)</summary>
+          <div class="gd-config-body">
+            <p class="muted small">
+              Tạo OAuth Client loại <b>Desktop app</b> trên Google Cloud Console (bật Google Drive API), tải file <code>client_secret_*.json</code> hoặc dán Client ID / Secret vào đây. Token được mã hoá DPAPI trên máy bạn.
+            </p>
+            <div class="form-grid">
+              <div class="field-group">
+                <label for="gd-cid">Client ID</label>
+                <input type="text" id="gd-cid" class="input input-sm" placeholder="xxx.apps.googleusercontent.com" />
+              </div>
+              <div class="field-group">
+                <label for="gd-csec">Client Secret</label>
+                <input type="password" id="gd-csec" class="input input-sm" placeholder="GOCSPX-..." />
+              </div>
+            </div>
+            <div class="btn-row">
+              <input type="file" id="gd-json-file" accept=".json" hidden />
+              <button class="btn-secondary btn-sm" id="btn-gd-upload-json">📄 Nhập client_secret.json</button>
+              <button class="btn-primary btn-sm" id="btn-gd-save-client">Lưu Client</button>
+            </div>
+          </div>
+        </details>
+
+        <div class="gd-accounts-bar">
+          <div>
+            <strong>Tài khoản đã kết nối</strong>
+            <div class="gd-acct-list" id="gd-acct-list"></div>
+          </div>
+          <button class="btn-accent btn-sm" id="btn-gd-login">🔑 Đăng nhập Google mới</button>
+        </div>
+
+        <div class="gd-browser hidden" id="gd-browser">
+          <div class="gd-breadcrumb" id="gd-breadcrumb"></div>
+          <div class="gd-folder-list" id="gd-folder-list"></div>
+        </div>
+        <div class="modal-msg" id="gd-msg"></div>
+      </div>
+      <div class="modal-foot">
+        <button class="btn-ghost modal-close">Đóng</button>
+        <button class="btn-primary hidden" id="btn-gd-add-folder">➕ Thêm thư mục đang mở vào thư viện</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- MODAL: LEGACY PORTABLE IMPORT -->
+  <div class="modal-backdrop hidden" id="modal-legacy">
+    <div class="modal">
+      <div class="modal-head">
+        <h3>Nhập dữ liệu từ bản portable cũ</h3>
+        <button class="btn-ghost btn-xs modal-close">✕</button>
+      </div>
+      <div class="modal-body">
+        <div class="input-with-btn">
+          <input type="text" id="leg-folder" class="input" placeholder="Chọn thư mục chứa run_portable.bat / index..." />
+          <button class="btn-secondary btn-sm" id="btn-leg-pick">Chọn…</button>
+        </div>
+        <pre class="leg-summary hidden" id="leg-summary"></pre>
+        <div class="leg-opts hidden" id="leg-opts">
+          <label class="radio">
+            <input type="radio" name="leg-mode" value="inplace" checked />
+            <span>Dùng tại chỗ (giữ nguyên đường dẫn index cũ)</span>
+          </label>
+          <label class="radio">
+            <input type="radio" name="leg-mode" value="copy" />
+            <span>Sao chép sang thư mục dữ liệu của ứng dụng</span>
+          </label>
+          <label class="checkbox">
+            <input type="checkbox" id="leg-settings" checked />
+            <span>Nhập cả danh sách thư mục ảnh & cài đặt</span>
+          </label>
+        </div>
+        <div class="modal-msg" id="leg-msg"></div>
+      </div>
+      <div class="modal-foot">
+        <button class="btn-ghost modal-close">Đóng</button>
+        <button class="btn-primary hidden" id="btn-leg-import">Nhập ngay</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- LIGHTBOX -->
+  <div class="lightbox hidden" id="lightbox">
+    <button class="lb-close" id="lb-close">✕</button>
+    <button class="lb-nav lb-prev" id="lb-prev">‹</button>
+    <div class="lb-stage">
+      <img id="lb-img" alt="" />
+      <div class="lb-caption" id="lb-caption"></div>
+    </div>
+    <button class="lb-nav lb-next" id="lb-next">›</button>
+    <div class="lb-actions">
+      <button class="btn-primary btn-sm" id="lb-open">🖼 Mở ảnh</button>
+      <button class="btn-secondary btn-sm" id="lb-folder">📂 Mở thư mục</button>
+      <button class="btn-secondary btn-sm" id="lb-similar">🔁 Tìm ảnh giống</button>
+    </div>
+  </div>
+
+  <!-- TOAST -->
+  <div class="toast-stack" id="toast-stack"></div>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>

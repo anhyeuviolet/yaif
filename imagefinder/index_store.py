@@ -130,6 +130,83 @@ def read_json(p: Path) -> dict:
         return {}
 
 
+class IndexLockedError(RuntimeError):
+    pass
+
+
+class IndexLock:
+    """Khoá tiến trình ghi index trên <index_root>/.imagefinder.lock (non-blocking)."""
+
+    def __init__(self, index_root: Path):
+        self.root = Path(index_root)
+        self.path = self.root / ".imagefinder.lock"
+        self._fh = None
+
+    def acquire(self) -> None:
+        self.root.mkdir(parents=True, exist_ok=True)
+        fh = open(self.path, "a+", encoding="utf-8")
+        try:
+            if os.name == "nt":
+                import msvcrt
+                fh.seek(0)
+                if os.path.getsize(self.path) == 0:
+                    fh.write("1")
+                    fh.flush()
+                fh.seek(0)
+                try:
+                    msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
+                except OSError as e:
+                    raise IndexLockedError(
+                        f"Index tại {self.root} đang được tiến trình khác cập nhật/sửa."
+                    ) from e
+            else:
+                import fcntl
+                try:
+                    fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except OSError as e:
+                    raise IndexLockedError(
+                        f"Index tại {self.root} đang được tiến trình khác cập nhật/sửa."
+                    ) from e
+            self._fh = fh
+        except BaseException:
+            try:
+                fh.close()
+            except OSError:
+                pass
+            raise
+
+    def release(self) -> None:
+        if self._fh is None:
+            return
+        try:
+            if os.name == "nt":
+                import msvcrt
+                self._fh.seek(0)
+                try:
+                    msvcrt.locking(self._fh.fileno(), msvcrt.LK_UNLCK, 1)
+                except OSError:
+                    pass
+            else:
+                import fcntl
+                try:
+                    fcntl.flock(self._fh.fileno(), fcntl.LOCK_UN)
+                except OSError:
+                    pass
+        finally:
+            try:
+                self._fh.close()
+            except OSError:
+                pass
+            self._fh = None
+
+    def __enter__(self) -> "IndexLock":
+        self.acquire()
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        self.release()
+
+
 def _truncate_index(index, n: int) -> None:
     if index.ntotal > n:
         index.remove_ids(faiss.IDSelectorRange(n, index.ntotal))
@@ -353,30 +430,40 @@ class VectorStore:
     def pending(self) -> int:
         return len(self._pending_recs)
 
-    def commit(self) -> int:
-        if not self._pending_recs:
+    def commit(self, extra_append: Optional[Dict[str, List[dict]]] = None) -> int:
+        extra_append = extra_append or {}
+        if not self._pending_recs and not any(extra_append.values()):
             return 0
-        vecs = np.concatenate(self._pending_vecs, axis=0)
-        if self.index is None:
-            self.index = faiss.IndexFlatIP(vecs.shape[1])
-        elif self.index.d != vecs.shape[1]:
-            raise ValueError(f"Kích thước vector {vecs.shape[1]} khác index ({self.index.d})")
         self.dir.mkdir(parents=True, exist_ok=True)
-        self.index.add(vecs)
-        tmp = self.index_path.with_name("index.faiss.tmp")
-        faiss.write_index(self.index, str(tmp))
-        with open(tmp, "rb+") as f:
-            _fsync_file(f)
-        with open(self.records_path, "a", encoding="utf-8", newline="\n") as f:
-            for r in self._pending_recs:
-                f.write(json.dumps(r, ensure_ascii=False) + "\n")
-            _fsync_file(f)
-        replace_retry(tmp, self.index_path)
         n = len(self._pending_recs)
-        self.records.extend(self._pending_recs)
-        self._pending_vecs.clear()
-        self._pending_recs.clear()
-        self._write_meta()
+        if n:
+            vecs = np.concatenate(self._pending_vecs, axis=0)
+            if self.index is None:
+                self.index = faiss.IndexFlatIP(vecs.shape[1])
+            elif self.index.d != vecs.shape[1]:
+                raise ValueError(f"Kích thước vector {vecs.shape[1]} khác index ({self.index.d})")
+            self.index.add(vecs)
+            tmp = self.index_path.with_name("index.faiss.tmp")
+            faiss.write_index(self.index, str(tmp))
+            with open(tmp, "rb+") as f:
+                _fsync_file(f)
+            with open(self.records_path, "a", encoding="utf-8", newline="\n") as f:
+                for r in self._pending_recs:
+                    f.write(json.dumps(r, ensure_ascii=False) + "\n")
+                _fsync_file(f)
+        for name, recs in extra_append.items():
+            if not recs:
+                continue
+            with open(self.dir / name, "a", encoding="utf-8", newline="\n") as f:
+                for r in recs:
+                    f.write(json.dumps(r, ensure_ascii=False) + "\n")
+                _fsync_file(f)
+        if n:
+            replace_retry(tmp, self.index_path)
+            self.records.extend(self._pending_recs)
+            self._pending_vecs.clear()
+            self._pending_recs.clear()
+            self._write_meta()
         return n
 
     def remove_where(self, pred: Callable[[Optional[dict]], bool],

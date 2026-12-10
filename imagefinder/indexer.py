@@ -34,10 +34,9 @@ from typing import Callable, Dict, Iterable, List, Optional, Sequence, Set, Tupl
 
 from . import paths
 from .clouddrives import is_placeholder
-from .drives import canonical_drive
-from .index_store import _fsync_file
+from .drives import canonical_drive, is_gdrive_path
 from .imaging import (ALLOWED_EXTS, MAX_SIDE_FOR_EMB, load_image, long_path, norm_path, path_key,
-                      short_path)
+                      prepare_query, short_path)
 
 Log = Callable[[str], None]
 
@@ -59,10 +58,14 @@ class ScanResult:
     ok_roots: List[str] = field(default_factory=list)
     failed_dirs: List[str] = field(default_factory=list)
     cloud_only: Set[str] = field(default_factory=set)  # key file "chỉ có trên mây" bị bỏ qua
+    gdrive_meta: Dict[str, dict] = field(default_factory=dict)  # key -> metadata Drive
+    ok_gdrive_accounts: Set[str] = field(default_factory=set)
 
     def prunable(self, path: str) -> bool:
         """Có chắc chắn file này đã bị xoá không (nằm trong root quét được và
         không thuộc thư mục bị lỗi truy cập)?"""
+        if is_gdrive_path(path):
+            return canonical_drive(path).lower() in self.ok_gdrive_accounts
         k = path_key(path)
         if k in self.cloud_only:
             return False
@@ -77,9 +80,15 @@ def _under(key: str, root_key: str) -> bool:
 
 
 def scan_images(roots: Iterable[str], stop: threading.Event, log: Log = log,
-                download_cloud: bool = False) -> ScanResult:
+                download_cloud: bool = False,
+                gdrive_state: Optional[dict] = None,
+                gdrive_client_factory: Optional[Callable[[str], object]] = None) -> ScanResult:
     res = ScanResult()
+    gd_roots: List[str] = []
     for root in roots:
+        if is_gdrive_path(root):
+            gd_roots.append(str(root).strip())
+            continue
         root = norm_path(root)
         if not os.path.isdir(root):
             log(f"Bỏ qua (không truy cập được): {root}")
@@ -116,7 +125,55 @@ def scan_images(roots: Iterable[str], stop: threading.Event, log: Log = log,
     if res.cloud_only:
         log(f"Bỏ qua {len(res.cloud_only)} file chỉ có trên mây (chưa tải về máy). "
             "Bật “Cho phép tải file chỉ-trên-mây” nếu muốn index cả các file này.")
+
+    if gd_roots and not stop.is_set():
+        _scan_gdrive_roots(gd_roots, res, stop, log, gdrive_state, gdrive_client_factory)
     return res
+
+
+def _scan_gdrive_roots(gd_roots: List[str], res: ScanResult, stop: threading.Event,
+                       log: Log, gdrive_state: Optional[dict],
+                       gdrive_client_factory: Optional[Callable[[str], object]]) -> None:
+    from .gdrive import GDriveClient, GDriveError, make_uri, parse_uri
+
+    factory = gdrive_client_factory or (lambda acct: GDriveClient(acct))
+    state = gdrive_state if isinstance(gdrive_state, dict) else {}
+    by_acct: Dict[str, List[Tuple[str, str]]] = {}
+    for root in gd_roots:
+        try:
+            acct, fid = parse_uri(root)
+        except ValueError:
+            continue
+        by_acct.setdefault(acct, []).append((root, fid))
+
+    for acct, items in by_acct.items():
+        if stop.is_set():
+            break
+        all_ok = True
+        try:
+            with factory(acct) as cli:
+                for root_uri, fid in items:
+                    if stop.is_set():
+                        all_ok = False
+                        break
+                    prev = state.get(root_uri)
+                    try:
+                        files, new_st = cli.scan_folder(fid, stop, state=prev, log=log)
+                    except GDriveError as e:
+                        all_ok = False
+                        log(f"⚠ Google Drive ({acct}): không quét được {root_uri} ({e}) — giữ nguyên index cũ.")
+                        continue
+                    state[root_uri] = new_st
+                    for file_id, meta in files.items():
+                        uri = make_uri(acct, file_id)
+                        k = path_key(uri)
+                        res.files[k] = (uri, int(meta.get("mtime") or 0), int(meta.get("size") or 0))
+                        res.gdrive_meta[k] = {**meta, "account": acct}
+        except Exception as e:
+            all_ok = False
+            log(f"⚠ Google Drive ({acct}): {e} — giữ nguyên ảnh đã index.")
+        if all_ok and not stop.is_set():
+            res.ok_gdrive_accounts.add(f"gdrive://{acct}")
 
 
 # ---------------------------------------------------------------------------
@@ -231,13 +288,15 @@ class Options:
     min_box_ratio: float = 0.02
     det_batch: int = 8
     commit_every: int = 2048
-    commit_seconds: float = 90.0
+    commit_seconds: float = 180.0
     model: str = "ViT-B-32"
     pretrained: str = "laion2b_s34b_b79k"
     download_cloud: bool = False
     net_workers: int = 4       # số ảnh đọc đồng thời trên mỗi share mạng
     net_retries: int = 3
     net_retry_delay: float = 2.0
+    gdrive_thumb_size: int = 1024
+    gdrive_workers: int = 4
 
 
 @dataclass
@@ -255,12 +314,17 @@ class _Loaded:
 
 def run_indexing(roots: Sequence[str], out: Path, opts: Options, embedder,
                  detector_factory: Optional[Callable[[], object]] = None,
-                 stop: Optional[threading.Event] = None, log: Log = log) -> dict:
+                 stop: Optional[threading.Event] = None, log: Log = log,
+                 gdrive_client_factory: Optional[Callable[[str], object]] = None) -> dict:
     """Chạy index. embedder cần: preprocess(img)->tensor, embed_tensors(list)->ndarray.
     detector_factory() -> đối tượng có detect(list_img)->list[list[box]]."""
-    import imagehash
+    import io
 
-    from .index_store import VectorStore
+    import imagehash
+    from PIL import Image
+
+    from .gdrive import GDriveClient, GDriveError, load_gdrive_state, save_gdrive_state
+    from .index_store import IndexLock, VectorStore
 
     stop = stop or threading.Event()
     do_global = opts.mode in ("global", "both")
@@ -269,180 +333,233 @@ def run_indexing(roots: Sequence[str], out: Path, opts: Options, embedder,
     stats = {"scanned": 0, "global_added": 0, "objects_added": 0, "images_done": 0,
              "errors": 0, "offline": 0, "stopped": False}
 
-    emit("PHASE", "scan")
-    t0 = time.time()
-    scan = scan_images(roots, stop, log, opts.download_cloud)
-    stats["scanned"] = len(scan.files)
-    log(f"Tìm thấy {len(scan.files)} ảnh trong {time.time() - t0:.1f}s")
-    if stop.is_set():
-        stats["stopped"] = True
-        return stats
+    with IndexLock(out):
+        gd_state = load_gdrive_state(out)
+        emit("PHASE", "scan")
+        t0 = time.time()
+        scan = scan_images(roots, stop, log, opts.download_cloud, gd_state, gdrive_client_factory)
+        if scan.ok_gdrive_accounts:
+            save_gdrive_state(out, gd_state)
+        stats["scanned"] = len(scan.files)
+        log(f"Tìm thấy {len(scan.files)} ảnh trong {time.time() - t0:.1f}s")
+        if stop.is_set():
+            stats["stopped"] = True
+            return stats
 
-    gstore = ostore = None
-    todo_g: Set[str] = set()
-    todo_o: Set[str] = set()
-    if do_global:
-        gstore = VectorStore(out / "global", "paths.jsonl", "global", log).open(writable=True)
-        err = gstore.check_model(opts.model, opts.pretrained)
-        if err:
-            raise SystemExit(err)
-        gstore.set_model(opts.model, opts.pretrained)
-        gstore.ensure_rewritten()
-        todo_g = plan_global(gstore, scan, opts.prune, log)
-        log(f"Global: đã có {gstore.count}, cần index {len(todo_g)}")
-    if do_obj:
-        ostore = VectorStore(out / "objects", "objects.jsonl", "objects", log).open(writable=True)
-        err = ostore.check_model(opts.model, opts.pretrained)
-        if err:
-            raise SystemExit(err)
-        ostore.set_model(opts.model, opts.pretrained)
-        ostore.meta.update({"det_conf": opts.det_conf, "det_iou": opts.det_iou,
-                            "det_imgsz": opts.det_imgsz, "min_box_ratio": opts.min_box_ratio})
-        ostore.ensure_rewritten()
-        todo_o = plan_objects(ostore, scan, opts.prune, log)
-        log(f"Object: đã có {ostore.count} vật thể, cần quét {len(todo_o)} ảnh")
+        gstore = ostore = None
+        todo_g: Set[str] = set()
+        todo_o: Set[str] = set()
+        if do_global:
+            gstore = VectorStore(out / "global", "paths.jsonl", "global", log).open(writable=True)
+            err = gstore.check_model(opts.model, opts.pretrained)
+            if err:
+                raise SystemExit(err)
+            gstore.set_model(opts.model, opts.pretrained)
+            gstore.ensure_rewritten()
+            todo_g = plan_global(gstore, scan, opts.prune, log)
+            log(f"Global: đã có {gstore.count}, cần index {len(todo_g)}")
+        if do_obj:
+            ostore = VectorStore(out / "objects", "objects.jsonl", "objects", log).open(writable=True)
+            err = ostore.check_model(opts.model, opts.pretrained)
+            if err:
+                raise SystemExit(err)
+            ostore.set_model(opts.model, opts.pretrained)
+            ostore.meta.update({"det_conf": opts.det_conf, "det_iou": opts.det_iou,
+                                "det_imgsz": opts.det_imgsz, "min_box_ratio": opts.min_box_ratio})
+            ostore.ensure_rewritten()
+            todo_o = plan_objects(ostore, scan, opts.prune, log)
+            log(f"Object: đã có {ostore.count} vật thể, cần quét {len(todo_o)} ảnh")
 
-    todo = [k for k in scan.files if k in todo_g or k in todo_o]
-    total = len(todo)
-    emit("TOTAL", total)
-    if not total:
-        emit("PROGRESS", 0, 0)
-        log("Index đã cập nhật, không có ảnh mới.")
-        return stats
+        todo = [k for k in scan.files if k in todo_g or k in todo_o]
+        total = len(todo)
+        emit("TOTAL", total)
+        if not total:
+            emit("PROGRESS", 0, 0)
+            log("Index đã cập nhật, không có ảnh mới.")
+            return stats
 
-    detector = None
-    if do_obj and todo_o:
-        detector = detector_factory() if detector_factory else None
-        if detector is None:
-            log("Không nạp được YOLO -> bỏ qua object index.")
-            todo_o = set()
+        detector = None
+        if do_obj and todo_o:
+            detector = detector_factory() if detector_factory else None
+            if detector is None:
+                log("Không nạp được YOLO -> bỏ qua object index.")
+                todo_o = set()
 
-    max_side = MAX_SIDE_FOR_EMB if todo_o else 448
-    prep = embedder.preprocess
-    net = _NetGuard(opts, log)
+        max_side = MAX_SIDE_FOR_EMB if todo_o else 448
+        prep = embedder.preprocess
+        net = _NetGuard(opts, log)
 
-    def load(key: str) -> _Loaded:
-        p, mt, sz = scan.files[key]
-        item = _Loaded(p, mt, sz)
-        share = net.share_of(p)
-        if share and net.is_offline(share):
-            item.offline = True
-            return item
-        try:
-            img, orig = net.read(p, share, lambda: load_image(p, max_side))
-            item.img, item.orig = img, orig
-            if key in todo_g:
-                item.tensor = prep(img)
-                item.phash = str(imagehash.phash(img))
-        except _ShareOffline:
-            item.offline = True
-        except Exception as e:  # ảnh hỏng, không có quyền đọc...
-            item.error = f"{type(e).__name__}: {e}"
-        return item
+        gd_clients: Dict[str, object] = {}
+        gd_lock = threading.Lock()
+        gd_sem = threading.Semaphore(max(1, opts.gdrive_workers))
 
-    n_workers = opts.workers if opts.workers > 0 else max(2, min(8, (os.cpu_count() or 4) - 1))
-    bs = max(1, opts.batch_size)
-    emit("PHASE", "index")
-    t_start = time.time()
-    last_commit = time.time()
-    processed_buf: List[dict] = []
-    crop_tensors: List = []
-    crop_recs: List[dict] = []
-    done = 0
+        def get_gd_client(acct: str):
+            with gd_lock:
+                cli = gd_clients.get(acct)
+                if cli is None:
+                    cli = (gdrive_client_factory or (lambda a: GDriveClient(a)))(acct)
+                    gd_clients[acct] = cli
+                return cli
 
-    def flush_crops(force: bool = False) -> None:
-        nonlocal crop_tensors, crop_recs
-        while crop_tensors and (force or len(crop_tensors) >= bs):
-            t, r = crop_tensors[:bs], crop_recs[:bs]
-            crop_tensors, crop_recs = crop_tensors[bs:], crop_recs[bs:]
-            ostore.add(embedder.embed_tensors(t), r)
-
-    def commit(final: bool = False) -> None:
-        nonlocal last_commit, processed_buf
-        if gstore is not None and gstore.pending:
-            stats["global_added"] += gstore.commit()
-        if ostore is not None:
-            flush_crops(force=True)
-            stats["objects_added"] += ostore.commit()
-            if processed_buf:
-                with open(ostore.dir / "processed.jsonl", "a", encoding="utf-8", newline="\n") as f:
-                    for r in processed_buf:
-                        f.write(json.dumps(r, ensure_ascii=False) + "\n")
-                    _fsync_file(f)
-                processed_buf = []
-        last_commit = time.time()
-        emit("COMMIT", stats["global_added"], stats["objects_added"])
-
-    batches = [todo[i:i + bs] for i in range(0, total, bs)]
-    with ThreadPoolExecutor(max_workers=n_workers, thread_name_prefix="imgload") as pool:
-        nxt = [pool.submit(load, k) for k in batches[0]] if batches else []
-        for bi in range(len(batches)):
-            if stop.is_set():
-                break
-            items = [f.result() for f in nxt]
-            nxt = [pool.submit(load, k) for k in batches[bi + 1]] if bi + 1 < len(batches) else []
-
-            ok = [it for it in items if not it.error and not it.offline]
-            for it in items:
-                if it.error:
-                    stats["errors"] += 1
-                    log(f"Bỏ qua {it.path}: {it.error}")
-            n_offline = sum(1 for it in items if it.offline)
-            stats["offline"] += n_offline
-
-            # ---- global ----
-            g_items = [it for it in ok if it.tensor is not None]
-            if g_items and gstore is not None:
-                vecs = embedder.embed_tensors([it.tensor for it in g_items])
-                gstore.add(vecs, [{"path": it.path, "drive": canonical_drive(it.path),
-                                   "phash": it.phash, "mtime": it.mtime, "size": it.size}
-                                  for it in g_items])
-
-            # ---- objects ----
-            o_items = [it for it in ok if path_key(it.path) in todo_o]
-            for j in range(0, len(o_items), max(1, opts.det_batch)):
-                if stop.is_set():
-                    break
-                sub = o_items[j:j + opts.det_batch]
+        def load(key: str) -> _Loaded:
+            p, mt, sz = scan.files[key]
+            item = _Loaded(p, mt, sz)
+            gmeta = scan.gdrive_meta.get(key)
+            if gmeta is not None:
                 try:
-                    dets = detector.detect([it.img for it in sub])
+                    cli = get_gd_client(gmeta["account"])
+                    with gd_sem:
+                        raw = cli.download_image_bytes(
+                            gmeta["id"], gmeta.get("thumbnail_link", ""), opts.gdrive_thumb_size
+                        )
+                    with Image.open(io.BytesIO(raw)) as im:
+                        orig = im.size
+                        img = prepare_query(im, max_side=max_side)
+                    item.img, item.orig = img, orig
+                    if key in todo_g:
+                        item.tensor = prep(img)
+                        item.phash = str(imagehash.phash(img))
+                except GDriveError as e:
+                    item.offline = True
+                    item.error = str(e)
                 except Exception as e:
-                    log(f"Lỗi YOLO: {e}")
-                    dets = [None] * len(sub)
-                for it, boxes in zip(sub, dets):
-                    if boxes is None:
-                        continue
-                    n = _add_crops(it, boxes, opts.min_box_ratio, prep, crop_tensors, crop_recs)
-                    processed_buf.append({"path": it.path, "mtime": it.mtime, "size": it.size, "n": n})
-                flush_crops()
+                    item.error = f"{type(e).__name__}: {e}"
+                return item
 
-            for it in items:
-                it.img = it.tensor = None
-            done += len(items)
-            stats["images_done"] = done
-            elapsed = time.time() - t_start
-            rate = done / elapsed if elapsed > 0 else 0
-            eta = int((total - done) / rate) if rate > 0 else -1
-            emit("PROGRESS", done, total, f"{rate:.1f}", eta)
+            share = net.share_of(p)
+            if share and net.is_offline(share):
+                item.offline = True
+                return item
+            try:
+                img, orig = net.read(p, share, lambda: load_image(p, max_side))
+                item.img, item.orig = img, orig
+                if key in todo_g:
+                    item.tensor = prep(img)
+                    item.phash = str(imagehash.phash(img))
+            except _ShareOffline:
+                item.offline = True
+            except Exception as e:  # ảnh hỏng, không có quyền đọc...
+                item.error = f"{type(e).__name__}: {e}"
+            return item
 
-            pend = (gstore.pending if gstore else 0) + (ostore.pending if ostore else 0)
-            if (pend >= opts.commit_every or time.time() - last_commit >= opts.commit_seconds
-                    or (n_offline and pend)):
-                commit()  # share vừa mất kết nối -> lưu ngay phần đã làm
-            embedder_cache = getattr(embedder, "empty_cache", None)
-            if embedder_cache and bi % 20 == 19:
-                embedder_cache()
-        for f in nxt:
-            f.cancel()
+        n_workers = opts.workers if opts.workers > 0 else max(2, min(8, (os.cpu_count() or 4) - 1))
+        bs = max(1, opts.batch_size)
+        emit("PHASE", "index")
+        t_start = time.time()
+        last_commit = time.time()
+        processed_buf: List[dict] = []
+        crop_tensors: List = []
+        crop_recs: List[dict] = []
+        done = 0
 
-    commit(final=True)
-    stats["stopped"] = stop.is_set()
-    log(f"Xong: +{stats['global_added']} ảnh (global), +{stats['objects_added']} vật thể, "
-        f"{stats['errors']} lỗi, {time.time() - t_start:.0f}s")
-    if stats["offline"]:
-        log(f"{stats['offline']} ảnh trên ổ mạng mất kết nối ({', '.join(sorted(net.offline))}) "
-            "chưa được index — sẽ được xử lý ở lần cập nhật sau.")
-    return stats
+        def flush_crops(force: bool = False) -> None:
+            nonlocal crop_tensors, crop_recs
+            while crop_tensors and (force or len(crop_tensors) >= bs):
+                t, r = crop_tensors[:bs], crop_recs[:bs]
+                crop_tensors, crop_recs = crop_tensors[bs:], crop_recs[bs:]
+                ostore.add(embedder.embed_tensors(t), r)
+
+        def commit(final: bool = False) -> None:
+            nonlocal last_commit, processed_buf
+            if gstore is not None and gstore.pending:
+                stats["global_added"] += gstore.commit()
+            if ostore is not None:
+                flush_crops(force=True)
+                extra = {"processed.jsonl": processed_buf} if processed_buf else None
+                stats["objects_added"] += ostore.commit(extra_append=extra)
+                processed_buf = []
+            last_commit = time.time()
+            emit("COMMIT", stats["global_added"], stats["objects_added"])
+
+        try:
+            batches = [todo[i:i + bs] for i in range(0, total, bs)]
+            with ThreadPoolExecutor(max_workers=n_workers, thread_name_prefix="imgload") as pool:
+                nxt = [pool.submit(load, k) for k in batches[0]] if batches else []
+                for bi in range(len(batches)):
+                    if stop.is_set():
+                        break
+                    items = [f.result() for f in nxt]
+                    nxt = [pool.submit(load, k) for k in batches[bi + 1]] if bi + 1 < len(batches) else []
+
+                    ok = [it for it in items if not it.error and not it.offline]
+                    for it in items:
+                        if it.error and not it.offline:
+                            stats["errors"] += 1
+                            log(f"Bỏ qua {it.path}: {it.error}")
+                    n_offline = sum(1 for it in items if it.offline)
+                    stats["offline"] += n_offline
+
+                    # ---- global ----
+                    g_items = [it for it in ok if it.tensor is not None]
+                    if g_items and gstore is not None:
+                        vecs = embedder.embed_tensors([it.tensor for it in g_items])
+                        recs = []
+                        for it in g_items:
+                            rec = {"path": it.path, "drive": canonical_drive(it.path),
+                                   "phash": it.phash, "mtime": it.mtime, "size": it.size}
+                            gm = scan.gdrive_meta.get(path_key(it.path))
+                            if gm:
+                                rec["name"] = gm.get("name", "")
+                                rec["folder"] = gm.get("folder_path", "")
+                                rec["web_url"] = gm.get("web_url", "")
+                            recs.append(rec)
+                        gstore.add(vecs, recs)
+
+                    # ---- objects ----
+                    o_items = [it for it in ok if path_key(it.path) in todo_o]
+                    for j in range(0, len(o_items), max(1, opts.det_batch)):
+                        if stop.is_set():
+                            break
+                        sub = o_items[j:j + opts.det_batch]
+                        try:
+                            dets = detector.detect([it.img for it in sub])
+                        except Exception as e:
+                            log(f"Lỗi YOLO: {e}")
+                            dets = [None] * len(sub)
+                        for it, boxes in zip(sub, dets):
+                            if boxes is None:
+                                continue
+                            n = _add_crops(it, boxes, opts.min_box_ratio, prep, crop_tensors, crop_recs,
+                                             scan.gdrive_meta.get(path_key(it.path)))
+                            processed_buf.append({"path": it.path, "mtime": it.mtime, "size": it.size, "n": n})
+                        flush_crops()
+
+                    for it in items:
+                        it.img = it.tensor = None
+                    done += len(items)
+                    stats["images_done"] = done
+                    elapsed = time.time() - t_start
+                    rate = done / elapsed if elapsed > 0 else 0
+                    eta = int((total - done) / rate) if rate > 0 else -1
+                    emit("PROGRESS", done, total, f"{rate:.1f}", eta)
+
+                    pend = ((gstore.pending if gstore else 0) + (ostore.pending if ostore else 0)
+                            + len(processed_buf))
+                    if (pend >= opts.commit_every
+                            or (time.time() - last_commit >= opts.commit_seconds and pend >= 64)
+                            or (n_offline and pend)):
+                        commit()  # share vừa mất kết nối -> lưu ngay phần đã làm
+                    embedder_cache = getattr(embedder, "empty_cache", None)
+                    if embedder_cache and bi % 20 == 19:
+                        embedder_cache()
+                for f in nxt:
+                    f.cancel()
+
+            commit(final=True)
+        finally:
+            for cli in gd_clients.values():
+                try:
+                    cli.close()
+                except Exception:
+                    pass
+
+        stats["stopped"] = stop.is_set()
+        log(f"Xong: +{stats['global_added']} ảnh (global), +{stats['objects_added']} vật thể, "
+            f"{stats['errors']} lỗi, {time.time() - t_start:.0f}s")
+        if stats["offline"]:
+            log(f"{stats['offline']} ảnh trên ổ mạng/đám mây mất kết nối ({', '.join(sorted(net.offline))}) "
+                "chưa được index — sẽ được xử lý ở lần cập nhật sau.")
+        return stats
 
 
 class _ShareOffline(Exception):
@@ -517,7 +634,8 @@ class _NetGuard:
         raise AssertionError("unreachable")
 
 
-def _add_crops(it: _Loaded, boxes, min_ratio: float, prep, out_t: list, out_r: list) -> int:
+def _add_crops(it: _Loaded, boxes, min_ratio: float, prep, out_t: list, out_r: list,
+               gmeta: Optional[dict] = None) -> int:
     img = it.img
     n = 0
     w, h = img.size
@@ -533,13 +651,19 @@ def _add_crops(it: _Loaded, boxes, min_ratio: float, prep, out_t: list, out_r: l
             continue
         crop = img.crop((x1, y1, x2, y2))
         out_t.append(prep(crop))
-        out_r.append({
+        rec = {
             "path": it.path,
             # Box lưu theo toạ độ ảnh gốc (đã xoay EXIF) để hiển thị đúng.
             "box": [int(x1 * sx), int(y1 * sy), int(x2 * sx), int(y2 * sy)],
+            "wh": [int(ow), int(oh)],
             "label": label, "conf": round(conf, 3),
             "drive": canonical_drive(it.path), "mtime": it.mtime, "size": it.size,
-        })
+        }
+        if gmeta:
+            rec["name"] = gmeta.get("name", "")
+            rec["folder"] = gmeta.get("folder_path", "")
+            rec["web_url"] = gmeta.get("web_url", "")
+        out_r.append(rec)
         n += 1
     return n
 
@@ -588,6 +712,8 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--download-cloud", action="store_true",
                     help="Index cả file chỉ có trên mây (OneDrive...) — client sẽ tải chúng về máy")
     ap.add_argument("--net-workers", type=int, default=4, help="Số ảnh đọc đồng thời trên mỗi ổ mạng")
+    ap.add_argument("--gdrive-thumb-size", type=int, default=1024, help="Cỡ thumbnail tải từ Google Drive")
+    ap.add_argument("--gdrive-workers", type=int, default=4, help="Số luồng tải ảnh Google Drive")
     ap.add_argument("--clip-model", default="ViT-B-32")
     ap.add_argument("--clip-pretrained", default="laion2b_s34b_b79k")
     return ap
@@ -606,7 +732,9 @@ def main(argv: Optional[List[str]] = None) -> int:
     opts = Options(mode=a.mode, batch_size=a.batch_size, workers=a.workers, prune=not a.no_prune,
                    det_conf=a.det_conf, det_iou=a.det_iou, det_imgsz=a.det_imgsz,
                    min_box_ratio=a.min_box_ratio, model=a.clip_model, pretrained=a.clip_pretrained,
-                   download_cloud=a.download_cloud, net_workers=max(1, a.net_workers))
+                   download_cloud=a.download_cloud, net_workers=max(1, a.net_workers),
+                   gdrive_thumb_size=max(256, a.gdrive_thumb_size),
+                   gdrive_workers=max(1, a.gdrive_workers))
     try:
         def make_embedder():
             emit("PHASE", "load_model")
