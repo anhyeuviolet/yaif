@@ -290,6 +290,7 @@ class SearchEngine:
         return DEFAULT_CLIP_MODEL, DEFAULT_CLIP_PRETRAINED
 
     def ensure_models(self, need_detector: Optional[bool] = None) -> None:
+        from .config import sanitize_yolo_weights
         from .models import ClipEmbedder, Detector
 
         with self.lock:
@@ -302,12 +303,18 @@ class SearchEngine:
             if self.embedder is None:
                 self.embedder = ClipEmbedder(m, p, self.device, self.log)
             want_det = (self.o is not None) if need_detector is None else bool(need_detector)
+            meta = self.o.store.meta if self.o else {}
+            want_w = meta.get("yolo_model") or None
+            if self.detector not in (None, False) and want_w is not None:
+                cur_w = getattr(self.detector, "weights", None)
+                if cur_w and cur_w != sanitize_yolo_weights(want_w):
+                    self.detector = None
             if self.detector is None and want_det:
-                meta = self.o.store.meta if self.o else {}
                 try:
                     self.detector = Detector(self.device, float(meta.get("det_conf", 0.25)),
                                              float(meta.get("det_iou", 0.45)),
-                                             int(meta.get("det_imgsz", 640)), self.log)
+                                             int(meta.get("det_imgsz", 640)), self.log,
+                                             weights=want_w)
                 except Exception as e:
                     self.log(f"Không nạp được YOLO: {e}")
                     self.detector = False

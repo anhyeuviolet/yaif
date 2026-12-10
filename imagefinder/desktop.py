@@ -336,7 +336,14 @@ def _startup_background(ctrl: DesktopController, autostarted: bool) -> None:
         except (LegacyError, OSError) as e:
             state.bus.log(f"⚠ Không nhập tự động được bản cũ: {e}")
 
-    # 3. Tự cập nhật index khi khởi động cùng Windows
+    # 3. Kiểm tra bản cập nhật mới sau khi giao diện đã mở ổn định (~12s)
+    if cfg.get_startup("auto_check_updates"):
+        def _delayed_update_check() -> None:
+            if not ctrl._quitting.wait(12.0):
+                state.updater.check_if_due()
+        threading.Thread(target=_delayed_update_check, daemon=True).start()
+
+    # 4. Tự cập nhật index khi khởi động cùng Windows
     if autostarted and cfg.get_startup("auto_index_on_start") and cfg.image_roots:
         for _ in range(60):
             if ctrl._quitting.is_set():

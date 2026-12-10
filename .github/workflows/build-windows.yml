@@ -75,7 +75,7 @@ jobs:
         uses: actions/cache@v5
         with:
           path: build-models
-          key: models-vitb32-laion2b-yolov8s-v1
+          key: models-vitb32-laion2b-yolov8s-oiv7-v1
 
       - name: Fetch models
         if: env.BUNDLE_MODELS == 'true'
@@ -111,7 +111,7 @@ jobs:
           if ($env:BUNDLE_MODELS -eq 'true') {
             New-Item -ItemType Directory -Force "$dist\models" | Out-Null
             Copy-Item build-models\clip_* "$dist\models\"
-            Copy-Item build-models\yolov8s.pt "$dist\models\"
+            Copy-Item build-models\*.pt "$dist\models\"
           }
           Get-ChildItem $dist | Select-Object Name, Length | Format-Table -AutoSize
 
@@ -161,6 +161,10 @@ jobs:
         run: |
           & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" "/DAppVersion=${{ steps.ver.outputs.version }}" installer\ImageFinder.iss
           if ($LASTEXITCODE -ne 0) { throw "ISCC failed" }
+          $setup = Get-ChildItem dist\ImageFinder-Setup-*.exe | Select-Object -First 1
+          $hash = (Get-FileHash $setup.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  $($setup.Name)" | Set-Content -Encoding utf8NoBOM dist\SHA256SUMS.txt
+          Get-Content dist\SHA256SUMS.txt
 
       - name: Test per-user silent install / uninstall
         shell: pwsh
@@ -196,7 +200,9 @@ jobs:
           target_commitish: ${{ github.event_name == 'workflow_dispatch' && inputs.release_target || github.sha }}
           name: Yet Another Image Finder ${{ github.event_name == 'workflow_dispatch' && inputs.release_tag || github.ref_name }}
           generate_release_notes: true
-          files: dist/ImageFinder-Setup-*.exe
+          files: |
+            dist/ImageFinder-Setup-*.exe
+            dist/SHA256SUMS.txt
 
       # Artifact ~900 MB/bản: giữ ngắn hạn để không chạm quota lưu trữ của Actions.
       # Release đã chạy ở bước trên nên quota đầy cũng không làm hỏng việc phát hành.

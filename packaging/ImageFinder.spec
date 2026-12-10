@@ -23,6 +23,7 @@ hiddenimports = [
     "imagefinder.launcher",
     "imagefinder.desktop",
     "imagefinder.server",
+    "imagefinder.updater",
     "imagefinder.legacy",
     "imagefinder.netdrive",
     "imagefinder.clouddrives",

@@ -38,6 +38,7 @@ from pathlib import Path
 from typing import Callable, Dict, Iterable, List, Optional, Sequence, Set, Tuple
 
 from . import paths
+from .config import DEFAULT_YOLO_MODEL
 from .cloud import (CloudAuthError, CloudFile, CloudOffline, CloudURI, cloud_drive, drive_label,
                     file_uri, is_cloud, root_label, strip_label)
 from .clouddrives import is_placeholder
@@ -324,6 +325,7 @@ class Options:
     commit_seconds: float = 180.0
     model: str = "ViT-B-32"
     pretrained: str = "laion2b_s34b_b79k"
+    yolo_model: str = DEFAULT_YOLO_MODEL
     download_cloud: bool = False
     net_workers: int = 4       # số ảnh đọc đồng thời trên mỗi share mạng
     net_retries: int = 3
@@ -392,7 +394,8 @@ def run_indexing(roots: Sequence[str], out: Path, opts: Options, embedder,
                 raise SystemExit(err)
             ostore.set_model(opts.model, opts.pretrained)
             ostore.meta.update({"det_conf": opts.det_conf, "det_iou": opts.det_iou,
-                                "det_imgsz": opts.det_imgsz, "min_box_ratio": opts.min_box_ratio})
+                                "det_imgsz": opts.det_imgsz, "min_box_ratio": opts.min_box_ratio,
+                                "yolo_model": opts.yolo_model})
             ostore.ensure_rewritten()
             todo_o = plan_objects(ostore, scan, opts.prune, log)
             log(f"Object: đã có {ostore.count} vật thể, cần quét {len(todo_o)} ảnh")
@@ -862,6 +865,7 @@ def build_parser() -> argparse.ArgumentParser:
                     help="Số ảnh tải đồng thời trên mỗi tài khoản đám mây")
     ap.add_argument("--clip-model", default="ViT-B-32")
     ap.add_argument("--clip-pretrained", default="laion2b_s34b_b79k")
+    ap.add_argument("--yolo-model", default=DEFAULT_YOLO_MODEL)
     return ap
 
 
@@ -878,6 +882,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     opts = Options(mode=a.mode, batch_size=a.batch_size, workers=a.workers, prune=not a.no_prune,
                    det_conf=a.det_conf, det_iou=a.det_iou, det_imgsz=a.det_imgsz,
                    min_box_ratio=a.min_box_ratio, model=a.clip_model, pretrained=a.clip_pretrained,
+                   yolo_model=a.yolo_model,
                    download_cloud=a.download_cloud, net_workers=max(1, a.net_workers),
                    cloud_size=max(64, a.cloud_size), cloud_workers=max(1, a.cloud_workers))
     try:
@@ -889,7 +894,7 @@ def main(argv: Optional[List[str]] = None) -> int:
 
         def make_detector():
             try:
-                return Detector(a.device, a.det_conf, a.det_iou, a.det_imgsz, log)
+                return Detector(a.device, a.det_conf, a.det_iou, a.det_imgsz, log, weights=a.yolo_model)
             except Exception as e:
                 log(f"Lỗi nạp YOLO: {e}")
                 return None

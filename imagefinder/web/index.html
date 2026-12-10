@@ -58,6 +58,14 @@
 
     <!-- Main Workspace -->
     <main class="workspace">
+      <div class="update-banner hidden" id="update-banner">
+        <span id="update-banner-text">Có bản cập nhật mới!</span>
+        <div class="update-banner-actions">
+          <button class="btn-accent btn-xs" id="btn-banner-update">Xem &amp; Cập nhật</button>
+          <button class="btn-ghost btn-xs" id="btn-banner-dismiss" title="Ẩn thông báo">✕</button>
+        </div>
+      </div>
+
       <!-- TAB: SEARCH -->
       <section class="tab-panel active" id="tab-search">
         <div class="search-layout">
@@ -411,6 +419,11 @@
 
           <div class="card">
             <h3>Hiệu năng & Nhận diện vật thể (YOLO)</h3>
+            <div class="field-group" style="margin-bottom:12px">
+              <label for="set-yolo-model">Model nhận diện vật thể (YOLO)</label>
+              <select id="set-yolo-model" class="input"></select>
+              <div class="muted small" id="yolo-model-desc"></div>
+            </div>
             <div class="form-grid cols-3">
               <div class="field-group">
                 <label for="set-device">Thiết bị</label>
@@ -492,6 +505,20 @@
               <label class="checkbox">
                 <input type="checkbox" id="set-min-tray" />
                 <span>Thu nhỏ xuống khay hệ thống khi bấm nút đóng (X)</span>
+              </label>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-head">
+              <h3>Cập nhật ứng dụng</h3>
+              <button class="btn-secondary btn-sm" id="btn-check-update">🔄 Kiểm tra cập nhật</button>
+            </div>
+            <div class="startup-list">
+              <div class="muted" id="update-settings-status">Phiên bản hiện tại: v3.0.0</div>
+              <label class="checkbox">
+                <input type="checkbox" id="set-auto-update" />
+                <span>Tự động kiểm tra bản phát hành mới từ GitHub (mỗi ngày 1 lần)</span>
               </label>
             </div>
           </div>
@@ -686,6 +713,36 @@
       <div class="modal-foot">
         <button class="btn-ghost modal-close">Đóng</button>
         <button class="btn-primary hidden" id="btn-leg-import">Nhập ngay</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- MODAL: AUTO UPDATE -->
+  <div class="modal-backdrop hidden" id="modal-update">
+    <div class="modal">
+      <div class="modal-head">
+        <h3 id="upd-title">Cập nhật Yet Another Image Finder</h3>
+        <button class="btn-ghost btn-xs modal-close">✕</button>
+      </div>
+      <div class="modal-body">
+        <div id="upd-summary"></div>
+        <pre class="leg-summary hidden" id="upd-notes"></pre>
+        <div class="muted small hidden" id="upd-sha"></div>
+        <div class="upd-prog hidden" id="upd-prog">
+          <div class="job-bar-track"><div class="job-bar-fill" id="upd-prog-fill"></div></div>
+          <div class="muted small" id="upd-prog-msg">Đang tải…</div>
+        </div>
+        <div class="muted small hidden" id="upd-source-hint">
+          Bạn đang chạy từ mã nguồn (portable). Hãy chạy <code>git pull</code> trong thư mục repo hoặc tải bản cài mới từ trang Release.
+        </div>
+        <div class="modal-msg" id="upd-msg"></div>
+      </div>
+      <div class="modal-foot">
+        <button class="btn-ghost modal-close">Để sau</button>
+        <a class="btn-secondary hidden" id="btn-upd-web" target="_blank" rel="noopener">🌐 Mở trang Release</a>
+        <button class="btn-danger hidden" id="btn-upd-cancel">Huỷ tải</button>
+        <button class="btn-primary hidden" id="btn-upd-download">⬇ Tải &amp; Cài đặt ngay</button>
+        <button class="btn-primary hidden" id="btn-upd-install">🚀 Cài đặt &amp; Khởi động lại</button>
       </div>
     </div>
   </div>

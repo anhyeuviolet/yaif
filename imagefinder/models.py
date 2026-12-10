@@ -15,8 +15,30 @@ from typing import Callable, Dict, List, Optional, Sequence
 import numpy as np
 
 from . import paths
+from .config import DEFAULT_YOLO_MODEL, sanitize_yolo_weights
 
-YOLO_WEIGHTS = "yolov8s.pt"
+YOLO_WEIGHTS = DEFAULT_YOLO_MODEL
+
+YOLO_PRESETS: List[Dict[str, object]] = [
+    {
+        "weights": "yolov8s-oiv7.pt",
+        "label": "YOLOv8s OpenImages V7 (600 lớp · Khuyên dùng)",
+        "desc": "Nhận diện 600 loại vật thể: nội thất, ngoại thất, đèn, tủ kệ, thiết bị, kiến trúc…",
+        "classes": 600,
+    },
+    {
+        "weights": "yolo11s.pt",
+        "label": "YOLO11s COCO (80 lớp · Nhanh & nhẹ)",
+        "desc": "Thế hệ mới gọn nhẹ (~19 MB), xử lý nhanh trên CPU.",
+        "classes": 80,
+    },
+    {
+        "weights": "yolov8s.pt",
+        "label": "YOLOv8s COCO (80 lớp · Tương thích bản cũ)",
+        "desc": "Tương thích các index v1/v2 trước đây.",
+        "classes": 80,
+    },
+]
 
 Log = Callable[[str], None]
 
@@ -139,11 +161,12 @@ def _find_file(name: str) -> Optional[Path]:
     return None
 
 
-def yolo_weights_path() -> str:
-    """Đường dẫn tuyệt đối tới yolov8s.pt. Nếu chưa có, ultralytics sẽ tải về
+def yolo_weights_path(weights: Optional[str] = None) -> str:
+    """Đường dẫn tuyệt đối tới file trọng số YOLO. Nếu chưa có, ultralytics sẽ tải về
     đúng đường dẫn này (trong data_dir của user) thay vì thư mục hiện hành."""
-    p = _find_file(YOLO_WEIGHTS)
-    return str(p) if p else str(paths.models_dir() / YOLO_WEIGHTS)
+    name = sanitize_yolo_weights(weights)
+    p = _find_file(name)
+    return str(p) if p else str(paths.models_dir() / name)
 
 
 def clip_weights_file(model: str, pretrained: str) -> Optional[Path]:
@@ -228,21 +251,22 @@ class Detector:
     """Bọc YOLO (ultralytics). Nhận ảnh PIL RGB, trả box theo toạ độ ảnh đó."""
 
     def __init__(self, device: str = "auto", conf: float = 0.25, iou: float = 0.45,
-                 imgsz: int = 640, log: Optional[Log] = None):
+                 imgsz: int = 640, log: Optional[Log] = None, weights: Optional[str] = None):
         try:
             from ultralytics import YOLO
         except Exception as e:
             raise RuntimeError(f"Thiếu thư viện ultralytics: {e}") from e
         self.device = resolve_device(device, log)
         self.conf, self.iou, self.imgsz = conf, iou, imgsz
-        w = yolo_weights_path()
+        self.weights = sanitize_yolo_weights(weights)
+        w = yolo_weights_path(self.weights)
         if log:
             log(f"Nạp YOLO {Path(w).name} trên {self.device}")
         try:
             self.model = YOLO(w)
         except Exception as e:
             raise ModelLoadError(
-                f"Không nạp/tải được {YOLO_WEIGHTS} (lần đầu cần Internet tới github.com, hoặc chép "
+                f"Không nạp/tải được {self.weights} (lần đầu cần Internet tới github.com, hoặc chép "
                 f"file vào {paths.models_dir()}). Chi tiết: {e}") from e
         self.names = self.model.names
 

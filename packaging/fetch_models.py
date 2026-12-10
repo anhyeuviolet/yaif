@@ -4,7 +4,7 @@
 
 Tạo:
     clip_ViT-B-32__laion2b_s34b_b79k.<safetensors|bin>
-    yolov8s.pt
+    yolov8s-oiv7.pt
 """
 
 from __future__ import annotations
@@ -17,9 +17,9 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from imagefinder.config import DEFAULT_CLIP_MODEL, DEFAULT_CLIP_PRETRAINED  # noqa: E402
+from imagefinder.config import DEFAULT_CLIP_MODEL, DEFAULT_CLIP_PRETRAINED, DEFAULT_YOLO_MODEL  # noqa: E402
 
-YOLO_URL = "https://github.com/ultralytics/assets/releases/download/v8.3.0/yolov8s.pt"
+YOLO_RELEASE_BASE = "https://github.com/ultralytics/assets/releases/download/v8.3.0"
 
 
 def fetch_clip(out: Path, model: str, pretrained: str, cache: Path) -> Path:
@@ -40,13 +40,14 @@ def fetch_clip(out: Path, model: str, pretrained: str, cache: Path) -> Path:
     return dst
 
 
-def fetch_yolo(out: Path) -> Path:
-    dst = out / "yolov8s.pt"
+def fetch_yolo(out: Path, yolo_name: str = DEFAULT_YOLO_MODEL) -> Path:
+    dst = out / yolo_name
     if dst.exists() and dst.stat().st_size > 1e6:
-        print("YOLO: đã có yolov8s.pt")
+        print(f"YOLO: đã có {yolo_name}")
         return dst
     tmp = dst.with_suffix(".part")
-    with urllib.request.urlopen(YOLO_URL, timeout=120) as r, open(tmp, "wb") as f:
+    url = f"{YOLO_RELEASE_BASE}/{yolo_name}"
+    with urllib.request.urlopen(url, timeout=120) as r, open(tmp, "wb") as f:
         shutil.copyfileobj(r, f)
     tmp.replace(dst)
     print(f"YOLO: {dst} ({dst.stat().st_size / 1e6:.0f} MB)")
@@ -64,10 +65,11 @@ def main() -> int:
     ap.add_argument("--cache", default=None)
     ap.add_argument("--model", default=DEFAULT_CLIP_MODEL)
     ap.add_argument("--pretrained", default=DEFAULT_CLIP_PRETRAINED)
+    ap.add_argument("--yolo", default=DEFAULT_YOLO_MODEL)
     a = ap.parse_args()
     out = Path(a.out)
     out.mkdir(parents=True, exist_ok=True)
-    fetch_yolo(out)
+    fetch_yolo(out, a.yolo)
     fetch_clip(out, a.model, a.pretrained, Path(a.cache) if a.cache else out / ".cache")
     shutil.rmtree(out / ".cache", ignore_errors=True)
     return 0

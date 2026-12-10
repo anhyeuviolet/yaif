@@ -17,6 +17,9 @@
     selectedHitIndex: -1,
     lbIndex: -1,
     selectedModel: null,
+    yoloPresets: [],
+    updateInfo: null,
+    updateDismissed: false,
     cloudScheme: "gdrive", // "gdrive" | "onedrive"
     cloudAccount: null,
     cloudStack: [],        // [{ref, name}]
@@ -159,6 +162,8 @@
     // Settings
     state.selectedModel = { model: cfg.clip_model, pretrained: cfg.clip_pretrained };
     renderModels(d.model_presets || [], cfg, eng);
+    state.yoloPresets = d.yolo_presets || [];
+    renderYoloPresets(state.yoloPresets, cfg.yolo_model);
     $("#set-device").value = cfg.device || "auto";
     $("#set-batch").value = cfg.batch_size || 64;
     $("#set-workers").value = cfg.workers || 0;
@@ -176,6 +181,8 @@
     $("#set-start-min").checked = Boolean(st.start_minimized);
     $("#set-auto-index").checked = Boolean(st.auto_index_on_start);
     $("#set-min-tray").checked = Boolean(st.minimize_to_tray);
+    $("#set-auto-update").checked = st.auto_check_updates !== false;
+    updateAutoUpdateUI(d.update);
     const an = $("#autostart-note");
     if (d.autostart && d.autostart.disabled_by_user) {
       an.textContent = "⚠ Đang bị tắt trong Task Manager › Startup apps. Tích lại để bật.";
@@ -317,6 +324,92 @@
     }
   }
 
+  function renderYoloPresets(presets, current) {
+    const sel = $("#set-yolo-model");
+    if (!sel) return;
+    sel.innerHTML = "";
+    for (const p of presets) {
+      const opt = document.createElement("option");
+      opt.value = p.weights;
+      opt.textContent = p.label;
+      sel.appendChild(opt);
+    }
+    if (current) sel.value = current;
+    const picked = presets.find((x) => x.weights === sel.value) || presets[0];
+    $("#yolo-model-desc").textContent = picked ? picked.desc : "";
+  }
+
+  function updateAutoUpdateUI(u) {
+    if (!u) return;
+    state.updateInfo = u;
+    const stEl = $("#update-settings-status");
+    if (stEl) {
+      if (u.available) {
+        stEl.textContent = `★ Có bản mới v${u.latest_version} (đang dùng v${u.current_version}).`;
+      } else if (u.error) {
+        stEl.textContent = `⚠ ${u.error} (đang dùng v${u.current_version})`;
+      } else if (u.message) {
+        stEl.textContent = u.message;
+      } else {
+        stEl.textContent = `Phiên bản hiện tại: v${u.current_version}`;
+      }
+    }
+
+    const banner = $("#update-banner");
+    const showBanner = Boolean(u.available && !state.updateDismissed);
+    banner.classList.toggle("hidden", !showBanner);
+    if (showBanner) {
+      $("#update-banner-text").textContent = u.state === "downloading"
+        ? (u.message || `Đang tải v${u.latest_version}…`)
+        : (u.state === "ready"
+          ? `✔ Đã tải xong v${u.latest_version} — sẵn sàng cài đặt!`
+          : `★ Đã có phiên bản mới v${u.latest_version} (hiện tại v${u.current_version})`);
+      $("#btn-banner-update").textContent = u.state === "ready" ? "🚀 Cài đặt ngay" : "Xem & Cập nhật";
+    }
+
+    $("#upd-title").textContent = u.available
+      ? `Có bản cập nhật mới: v${u.latest_version}`
+      : `Kiểm tra cập nhật (v${u.current_version})`;
+    $("#upd-summary").textContent = u.available
+      ? `Phiên bản hiện tại: v${u.current_version} → Phiên bản mới: v${u.latest_version}` + (u.installer_size ? ` (${fmtSize(u.installer_size)})` : "")
+      : (u.message || `Bạn đang dùng phiên bản mới nhất v${u.current_version}.`);
+
+    const notesEl = $("#upd-notes");
+    if (u.release_notes) {
+      notesEl.textContent = u.release_notes;
+      notesEl.classList.remove("hidden");
+    } else {
+      notesEl.classList.add("hidden");
+    }
+
+    const shaEl = $("#upd-sha");
+    if (u.sha256) {
+      shaEl.textContent = `SHA-256: ${u.sha256}`;
+      shaEl.classList.remove("hidden");
+    } else {
+      shaEl.classList.add("hidden");
+    }
+
+    const isDl = u.state === "downloading";
+    const isReady = u.state === "ready";
+    $("#upd-prog").classList.toggle("hidden", !isDl && !isReady);
+    $("#upd-prog-fill").style.width = `${u.progress || 0}%`;
+    $("#upd-prog-msg").textContent = u.message || "";
+    $("#upd-source-hint").classList.toggle("hidden", !u.available || Boolean(u.frozen));
+    $("#upd-msg").textContent = u.error || "";
+
+    const webBtn = $("#btn-upd-web");
+    if (u.release_url) {
+      webBtn.href = u.release_url;
+      webBtn.classList.remove("hidden");
+    } else {
+      webBtn.classList.add("hidden");
+    }
+    $("#btn-upd-cancel").classList.toggle("hidden", !isDl);
+    $("#btn-upd-download").classList.toggle("hidden", !(u.available && u.can_auto_install && !isDl && !isReady));
+    $("#btn-upd-install").classList.toggle("hidden", !isReady);
+  }
+
   function updateJobUI(job) {
     if (!job) return;
     const running = Boolean(job.running);
@@ -342,6 +435,7 @@
       pre.scrollTop = pre.scrollHeight;
     });
     es.addEventListener("index_progress", (e) => updateJobUI(JSON.parse(e.data)));
+    es.addEventListener("update_status", (e) => updateAutoUpdateUI(JSON.parse(e.data)));
     es.addEventListener("state_changed", () => loadState());
     es.onerror = () => {
       es.close();
@@ -1215,6 +1309,7 @@
         body: JSON.stringify({
           clip_model: state.selectedModel.model,
           clip_pretrained: state.selectedModel.pretrained,
+          yolo_model: $("#set-yolo-model").value,
           device: $("#set-device").value,
           batch_size: Number($("#set-batch").value),
           workers: Number($("#set-workers").value),
@@ -1229,12 +1324,54 @@
             start_minimized: $("#set-start-min").checked,
             auto_index_on_start: $("#set-auto-index").checked,
             minimize_to_tray: $("#set-min-tray").checked,
+            auto_check_updates: $("#set-auto-update").checked,
           },
         }),
       });
       toast("Đã lưu cài đặt.");
       await loadState();
     } catch (e) { toast(e.message, "err"); }
+  });
+  $("#set-yolo-model").addEventListener("change", (e) => {
+    const picked = (state.yoloPresets || []).find((x) => x.weights === e.target.value);
+    $("#yolo-model-desc").textContent = picked ? picked.desc : "";
+  });
+  $("#btn-check-update").addEventListener("click", async () => {
+    const btn = $("#btn-check-update");
+    btn.disabled = true;
+    try {
+      const u = await api("/api/update/check", { method: "POST" });
+      state.updateDismissed = false;
+      updateAutoUpdateUI(u);
+      $("#modal-update").classList.remove("hidden");
+    } catch (e) { toast(e.message, "err"); }
+    finally { btn.disabled = false; }
+  });
+  $("#btn-banner-update").addEventListener("click", () => $("#modal-update").classList.remove("hidden"));
+  $("#btn-banner-dismiss").addEventListener("click", () => {
+    state.updateDismissed = true;
+    $("#update-banner").classList.add("hidden");
+  });
+  $("#btn-upd-download").addEventListener("click", async () => {
+    try {
+      const u = await api("/api/update/download", { method: "POST" });
+      updateAutoUpdateUI(u);
+    } catch (e) { $("#upd-msg").textContent = e.message; }
+  });
+  $("#btn-upd-cancel").addEventListener("click", async () => {
+    const u = await api("/api/update/cancel", { method: "POST" });
+    updateAutoUpdateUI(u);
+  });
+  $("#btn-upd-install").addEventListener("click", async () => {
+    const btn = $("#btn-upd-install");
+    btn.disabled = true;
+    try {
+      await api("/api/update/install", { method: "POST" });
+      toast("Đang khởi chạy bộ cài cập nhật…");
+    } catch (e) {
+      $("#upd-msg").textContent = e.message;
+      btn.disabled = false;
+    }
   });
   $("#btn-reset-settings").addEventListener("click", async () => {
     if (!confirm("Đưa cài đặt về mặc định? (Thư mục ảnh và index được giữ nguyên)")) return;

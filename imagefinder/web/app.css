@@ -78,7 +78,14 @@ html[data-theme="light"] .nav-item:hover { background: rgba(15, 23, 42, 0.05); }
 .pill-model { margin-top: 4px; padding-top: 4px; border-top: 1px solid var(--border); font-size: 11px; color: var(--cyan); font-family: var(--font-mono); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 
 .workspace { flex: 1; min-width: 0; position: relative; overflow: hidden; display: flex; flex-direction: column; }
-.tab-panel { display: none; flex: 1; height: 100%; overflow: hidden; }
+.tab-panel { display: none; flex: 1; min-height: 0; overflow: hidden; }
+.update-banner {
+  display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap;
+  padding: 8px 16px; background: rgba(56, 189, 248, 0.12); border-bottom: 1px solid rgba(56, 189, 248, 0.35);
+  font-size: 13px; flex-shrink: 0;
+}
+.update-banner-actions { display: flex; align-items: center; gap: 6px; }
+.upd-prog { display: flex; flex-direction: column; gap: 6px; }
 .tab-panel.active { display: flex; flex-direction: column; }
 .page-wrap { padding: 22px 26px 76px; overflow-y: auto; flex: 1; max-width: 1160px; width: 100%; margin: 0 auto; }
 .page-header { display: flex; justify-content: space-between; align-items: flex-start; gap: 16px; margin-bottom: 18px; }

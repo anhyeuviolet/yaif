@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import configparser
+import re
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -10,6 +11,15 @@ from . import paths
 
 DEFAULT_CLIP_MODEL = "ViT-B-32"
 DEFAULT_CLIP_PRETRAINED = "laion2b_s34b_b79k"
+DEFAULT_YOLO_MODEL = "yolov8s-oiv7.pt"
+
+
+def sanitize_yolo_weights(value: Optional[str]) -> str:
+    """Chuẩn hoá tên file trọng số YOLO (.pt), chống path traversal."""
+    name = Path(str(value or "").replace("\\", "/")).name.strip()
+    if name and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*\.pt", name, flags=re.IGNORECASE):
+        return name
+    return DEFAULT_YOLO_MODEL
 
 DEFAULTS: Dict[str, Dict[str, str]] = {
     "SCAN": {
@@ -31,6 +41,7 @@ DEFAULTS: Dict[str, Dict[str, str]] = {
         "iou_threshold": "0.45",
         "image_size": "640",
         "min_box_ratio": "0.02",
+        "yolo_model": DEFAULT_YOLO_MODEL,
     },
     "UI": {
         "default_topk": "24",
@@ -46,6 +57,7 @@ DEFAULTS: Dict[str, Dict[str, str]] = {
         "start_search_server": "true",
         "auto_index_on_start": "false",
         "minimize_to_tray": "true",
+        "auto_check_updates": "true",
     },
     "RECENT": {
         "recent_scan_paths": "",
@@ -277,6 +289,14 @@ class Config:
     @min_box_ratio.setter
     def min_box_ratio(self, v: float) -> None:
         self._set("DETECTION", "min_box_ratio", round(max(0.0, min(0.5, float(v))), 4))
+
+    @property
+    def yolo_model(self) -> str:
+        return sanitize_yolo_weights(self._get("DETECTION", "yolo_model"))
+
+    @yolo_model.setter
+    def yolo_model(self, v: Optional[str]) -> None:
+        self._set("DETECTION", "yolo_model", sanitize_yolo_weights(v))
 
     # ---------------- UI ----------------
     @property

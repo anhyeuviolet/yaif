@@ -55,4 +55,8 @@ if (-not $iscc) {
 }
 & $iscc "/DAppVersion=$Version" installer\ImageFinder.iss
 if ($LASTEXITCODE -ne 0) { throw "ISCC failed" }
-Write-Host "Xong: dist\ImageFinder-Setup-$Version.exe"
+$setup = Join-Path $Root "dist\ImageFinder-Setup-$Version.exe"
+$hash = (Get-FileHash $setup -Algorithm SHA256).Hash.ToLowerInvariant()
+$sums = Join-Path $Root "dist\SHA256SUMS.txt"
+"$hash  $(Split-Path -Leaf $setup)" | Set-Content -Encoding utf8NoBOM $sums
+Write-Host "Xong: $setup (SHA256: $hash)"

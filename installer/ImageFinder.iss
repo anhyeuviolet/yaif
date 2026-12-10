@@ -127,6 +127,7 @@ Filename: "{localappdata}\ImageFinder\imagefinder_config.ini"; Section: "STARTUP
 
 [Run]
 Filename: "{app}\{#AppExe}"; Description: "{cm:LaunchApp}"; Flags: nowait postinstall skipifsilent
+Filename: "{app}\{#AppExe}"; Flags: nowait skipifnotsilent; Check: WantsRelaunch
 
 [UninstallRun]
 ; Chỉ dừng tiến trình của chính user (không cần quyền Admin).
@@ -144,6 +145,11 @@ begin
     Result := 'true'
   else
     Result := 'false';
+end;
+
+function WantsRelaunch(): Boolean;
+begin
+  Result := ExpandConstant('{param:RELAUNCH|0}') = '1';
 end;
 
 function LegacyLooksValid(Dir: String): Boolean;

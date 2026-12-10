@@ -11,12 +11,13 @@
 [![Platform](https://img.shields.io/badge/Windows-10%20%2F%2011%20(User--mode)-0284c7?style=for-the-badge&logo=windows)](installer/ImageFinder.iss)
 [![Python](https://img.shields.io/badge/Python-3.11%2B-10b981?style=for-the-badge&logo=python&logoColor=white)](requirements.txt)
 [![AI](https://img.shields.io/badge/CLIP%20%C2%B7%20SigLIP%202%20%C2%B7%20YOLOv8%20%C2%B7%20FAISS-8b5cf6?style=for-the-badge)](imagefinder/models.py)
+[![License: AGPL-3.0](https://img.shields.io/badge/License-AGPL--3.0-blue?style=for-the-badge)](LICENSE)
 
 </div>
 
 ---
 
-> *"Đừng nhớ tên file nữa — hãy tìm bức ảnh hoàng hôn ở Đà Lạt, chiếc hoá đơn tháng trước, hay một vật thể nhỏ nằm góc ảnh trong hàng chục nghìn tấm hình chỉ trong vài mili-giây."*
+> *"Đừng nhớ tên file nữa — hãy tìm mẫu ghế gỗ, đèn thả trần, mặt tiền kiến trúc, hay một chi tiết nhỏ nằm góc ảnh trong hàng chục nghìn tấm hình chỉ trong vài mili-giây."*
 
 **Yet Another Image Finder (v3.0.0)** kết hợp sức mạnh tìm kiếm ảnh ngữ nghĩa & vật thể với một **Desktop App Studio thống nhất** (FastAPI + WebView2 / Edge App Mode + System Tray), hỗ trợ **tìm kiếm tiếng Việt** (SigLIP 2 / XLM-RoBERTa), **khoanh vùng vật thể trực tiếp trên ảnh mẫu**, **cache thumbnail trên đĩa**, và **kết nối trực tiếp Google Drive API + OneDrive (Microsoft Graph)** không cần cài client đồng bộ.
 
@@ -100,6 +101,14 @@ Chọn trực tiếp trong tab **Cài đặt & Model** của ứng dụng:
 > [!NOTE]
 > Đổi sang model khác (ví dụ từ `ViT-B-32` sang `SigLIP 2`) yêu cầu chọn thư mục index mới hoặc tạo lại index cũ vì số chiều / không gian vector khác nhau.
 
+### Model nhận diện vật thể (YOLO Detector)
+
+| Preset | Trọng số | Số lớp | Ghi chú |
+|---|---|---:|---|
+| **YOLOv8s OpenImages V7** *(Mặc định)* | `yolov8s-oiv7.pt` | **600** | Nhận diện phong phú đồ nội thất, ngoại thất, đèn, tủ kệ, kiến trúc… |
+| **YOLO11s COCO** | `yolo11s.pt` | 80 | Gọn nhẹ, xử lý nhanh trên CPU |
+| **YOLOv8s COCO** | `yolov8s.pt` | 80 | Tương thích index v1/v2 cũ |
+
 ---
 
 ## Cài đặt & Sử dụng nhanh
@@ -107,8 +116,9 @@ Chọn trực tiếp trong tab **Cài đặt & Model** của ứng dụng:
 ### Cách 1: Dùng bản cài đặt Windows (Khuyên dùng)
 1. Tải `ImageFinder-Setup-x.y.z.exe` từ trang **Releases** (hoặc artifact của GitHub Actions).
 2. Chạy cài đặt — **không hỏi quyền Admin**, cài vào `%LOCALAPPDATA%\Programs\ImageFinder`.
-   - Bản cài đã đóng gói sẵn Python, thư viện, model CLIP mặc định và YOLOv8s — chạy offline ngay lập tức.
+   - Bản cài đã đóng gói sẵn Python, thư viện, model CLIP mặc định và `yolov8s-oiv7.pt` — chạy offline ngay lập tức.
    - Ở trang *Dữ liệu từ bản portable cũ*, bạn có thể chọn thư mục bản cũ để kế thừa index và cài đặt (hỗ trợ cài im lặng với `/LEGACYDIR="D:\ImageFinder"`).
+   - **Tự kiểm tra & cập nhật 1 chạm**: khi có bản Release mới trên GitHub, app tự kiểm tra mã `SHA-256` từ `SHA256SUMS.txt` trước khi chạy bộ cài cập nhật.
 3. Mở **Yet Another Image Finder** → tab **Thư viện & Nguồn** → thêm thư mục / NAS / Google Drive / OneDrive → **Cập nhật index** → chuyển sang **Tìm kiếm**.
 
 ### Cách 2: Chạy từ Source (Portable / Dev)
@@ -199,6 +209,7 @@ imagefinder/
   config.py                  Cấu hình INI
   paths.py                   Quản lý thư mục chương trình / dữ liệu (per-user & portable)
   autostart.py               Khởi động cùng Windows (HKCU)
+  updater.py                 Kiểm tra & tự cập nhật từ GitHub Releases (xác thực SHA-256)
   winutil.py                 Quản lý tiến trình con, SingleInstance, cổng trống
 packaging/                   PyInstaller spec, script tải model
 installer/                   Inno Setup script (Tiếng Việt + Tiếng Anh)
@@ -232,6 +243,12 @@ build_installer.bat
 ```
 
 GitHub Actions (`.github/workflows/build-windows.yml`) tự động chạy `pytest`, đóng gói PyInstaller, tải model, chạy smoke test `ImageFinderWorker.exe` (xác minh app không ghi vào thư mục cài đặt), build `ImageFinder-Setup-*.exe` và thử cài/gỡ per-user.
+
+---
+
+## Giấy phép (License)
+
+Dự án được phát hành theo giấy phép **[GNU Affero General Public License v3.0 (AGPL-3.0)](LICENSE)** (tương thích với thư viện `ultralytics`).
 
 ---
 

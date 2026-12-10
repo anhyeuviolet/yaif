@@ -28,9 +28,10 @@ from .cloud import CloudError, CloudURI, is_cloud, registry, root_uri
 from .config import Config
 from .imaging import long_path
 from .launcher import nested_cloud_root, root_display, same_root
-from .models import MODEL_PRESETS
+from .models import MODEL_PRESETS, YOLO_PRESETS
 from .search_app import GLOBAL_MODE, Hit, SearchEngine, open_cloud, open_file, open_in_explorer
 from .thumbs import ThumbCache
+from .updater import UpdateError, UpdateManager
 from .winutil import spawn, terminate_tree
 
 
@@ -184,6 +185,7 @@ class JobState:
                 "--min-box-ratio", str(cfg.min_box_ratio),
                 "--clip-model", cfg.clip_model,
                 "--clip-pretrained", cfg.clip_pretrained,
+                "--yolo-model", cfg.yolo_model,
                 "--net-workers", str(cfg.network_workers),
                 "--cloud-size", str(cfg.cloud_index_size),
             ]
@@ -372,6 +374,8 @@ class AppState:
         self.engine = engine or SearchEngine(idx, self.cfg.device, log=self.bus.log)
         self.thumbs = ThumbCache(max_bytes=self.cfg.thumb_cache_mb * 1024 * 1024)
         self.jobs = JobState(self.bus, self.reload_engine, on_notify=on_notify)
+        quit_cb = getattr(window_controller, "quit_app", None)
+        self.updater = UpdateManager(bus=self.bus, on_quit=quit_cb)
 
     def reload_engine(self) -> None:
         try:
@@ -403,7 +407,9 @@ class AppState:
             "data_dir": str(paths.data_dir()),
             "engine": eng,
             "model_presets": MODEL_PRESETS,
+            "yolo_presets": YOLO_PRESETS,
             "jobs": self.jobs.snapshot(),
+            "update": self.updater.snapshot(),
             "cache": self.thumbs.stats(),
             "cloud": _cloud_status_payload(c),
             "logs": self.bus.recent_logs()[-200:],
@@ -418,6 +424,7 @@ class AppState:
                 "workers": c.workers,
                 "clip_model": c.clip_model,
                 "clip_pretrained": c.clip_pretrained,
+                "yolo_model": c.yolo_model,
                 "download_cloud_files": c.download_cloud_files,
                 "network_workers": c.network_workers,
                 "cloud_index_size": c.cloud_index_size,
@@ -437,6 +444,7 @@ class AppState:
                     "start_search_server": c.get_startup("start_search_server"),
                     "auto_index_on_start": c.get_startup("auto_index_on_start"),
                     "minimize_to_tray": c.get_startup("minimize_to_tray"),
+                    "auto_check_updates": c.get_startup("auto_check_updates"),
                 },
             },
             "autostart": {
@@ -1103,6 +1111,7 @@ def create_app(cfg: Optional[Config] = None, index_dir: Optional[Path] = None,
         c = state.cfg
         old_idx = c.index_directory
         old_dev = c.device
+        old_yolo = c.yolo_model
         mapping = {
             "index_directory": ("index_directory", str),
             "scan_mode": ("scan_mode", str),
@@ -1111,6 +1120,7 @@ def create_app(cfg: Optional[Config] = None, index_dir: Optional[Path] = None,
             "workers": ("workers", int),
             "clip_model": ("clip_model", str),
             "clip_pretrained": ("clip_pretrained", str),
+            "yolo_model": ("yolo_model", str),
             "download_cloud_files": ("download_cloud_files", bool),
             "network_workers": ("network_workers", int),
             "cloud_index_size": ("cloud_index_size", int),
@@ -1133,7 +1143,8 @@ def create_app(cfg: Optional[Config] = None, index_dir: Optional[Path] = None,
                     pass
         startup = body.get("startup")
         if isinstance(startup, dict):
-            for sk in ("start_minimized", "start_search_server", "auto_index_on_start", "minimize_to_tray"):
+            for sk in ("start_minimized", "start_search_server", "auto_index_on_start",
+                       "minimize_to_tray", "auto_check_updates"):
                 if sk in startup:
                     c.set_startup(sk, bool(startup[sk]))
         if not c.save():
@@ -1142,6 +1153,9 @@ def create_app(cfg: Optional[Config] = None, index_dir: Optional[Path] = None,
         cloud_cache.set_limit_mb(c.thumb_cache_mb)
         if c.index_directory != old_idx or c.device != old_dev:
             state.engine.set_index_root(Path(c.index_directory), c.device)
+        elif c.yolo_model != old_yolo:
+            with state.engine.lock:
+                state.engine.detector = None
         state.bus.publish("state_changed", {})
         return {"ok": True}
 
@@ -1194,6 +1208,36 @@ def create_app(cfg: Optional[Config] = None, index_dir: Optional[Path] = None,
             raise HTTPException(400, str(e))
         state.bus.publish("state_changed", {})
         return state.build_state_payload()["autostart"]
+
+    # ------------------------------------------------------------------ Auto Update
+    @app.get("/api/update/status")
+    def update_status():
+        return state.updater.snapshot()
+
+    @app.post("/api/update/check")
+    async def update_check():
+        return await asyncio.get_running_loop().run_in_executor(None, state.updater.check_now)
+
+    @app.post("/api/update/download")
+    def update_download():
+        try:
+            return state.updater.start_download()
+        except UpdateError as e:
+            raise HTTPException(400, str(e))
+
+    @app.post("/api/update/cancel")
+    def update_cancel():
+        return state.updater.cancel_download()
+
+    @app.post("/api/update/install")
+    def update_install():
+        jobs = state.jobs.snapshot()
+        if jobs["index"]["running"] or jobs["doctor"]["running"]:
+            raise HTTPException(409, "Đang có tác vụ quét hoặc bảo trì index — hãy đợi xong hoặc dừng trước khi cập nhật.")
+        try:
+            return state.updater.install_and_quit()
+        except UpdateError as e:
+            raise HTTPException(400, str(e))
 
     return app
 
