@@ -256,6 +256,7 @@ def test_fix_console_encoding_handles_none_streams(tmp_path, monkeypatch):
 
 def test_uvicorn_starts_with_none_stdio(tmp_path, monkeypatch):
     pytest.importorskip("uvicorn")
+    import types
     import httpx
     from imagefinder import paths
     from imagefinder.server import start_uvicorn_background
@@ -271,6 +272,8 @@ def test_uvicorn_starts_with_none_stdio(tmp_path, monkeypatch):
         port = find_free_port(18800, span=200)
         assert port is not None
 
+        # Giả lập môi trường PyInstaller GUI: stdio=None và websockets không có __version__
+        monkeypatch.setitem(sys.modules, "websockets", types.ModuleType("websockets"))
         monkeypatch.setattr(sys, "stdout", None)
         monkeypatch.setattr(sys, "stderr", None)
         server, thread = start_uvicorn_background(app, port)

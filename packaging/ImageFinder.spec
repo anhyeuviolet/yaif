@@ -9,6 +9,7 @@ import os
 import site
 from PyInstaller.utils.hooks import collect_all, collect_data_files, copy_metadata
 
+os.environ.setdefault("YOLO_AUTOINSTALL", "false")
 ROOT = os.path.abspath(os.path.join(SPECPATH, ".."))
 
 datas = [
@@ -41,11 +42,14 @@ hiddenimports = [
     "uvicorn.logging",
     "uvicorn.loops",
     "uvicorn.loops.auto",
+    "uvicorn.loops.asyncio",
     "uvicorn.protocols",
     "uvicorn.protocols.http",
     "uvicorn.protocols.http.auto",
+    "uvicorn.protocols.http.h11_impl",
     "uvicorn.lifespan",
     "uvicorn.lifespan.on",
+    "h11",
 ]
 
 # OAuth client của bản phát hành (tuỳ chọn): packaging/cloud_clients.json — CI tạo từ secrets.

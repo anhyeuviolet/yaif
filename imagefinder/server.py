@@ -1247,7 +1247,15 @@ def start_uvicorn_background(app: FastAPI, port: int) -> Tuple[object, threading
     import uvicorn
 
     config = uvicorn.Config(
-        app, host="127.0.0.1", port=port, log_level="warning", access_log=False, log_config=None
+        app,
+        host="127.0.0.1",
+        port=port,
+        log_level="warning",
+        access_log=False,
+        log_config=None,
+        ws="none",
+        http="h11",
+        loop="asyncio",
     )
     server = uvicorn.Server(config)
     server.install_signal_handlers = lambda: None
@@ -1284,7 +1292,15 @@ def run_standalone(index_root: Path, device: str = "auto", topk: int = 24,
     import uvicorn
 
     config = uvicorn.Config(
-        app, host="127.0.0.1", port=port, log_level="warning", access_log=False, log_config=None
+        app,
+        host="127.0.0.1",
+        port=port,
+        log_level="warning",
+        access_log=False,
+        log_config=None,
+        ws="none",
+        http="h11",
+        loop="asyncio",
     )
     server = uvicorn.Server(config)
     t = threading.Thread(target=server.run, daemon=True)
