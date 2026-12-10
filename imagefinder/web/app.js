@@ -21,6 +21,7 @@
     cloudAccount: null,
     cloudStack: [],        // [{ref, name}]
     cloudCurrent: null,
+    quickSources: null,
   };
 
   // ---------------- Toast & API helpers ----------------
@@ -203,31 +204,88 @@
     renderCloudModalAccounts();
   }
 
+  function normLocalPath(p) {
+    return String(p || "").replace(/\//g, "\\").replace(/\\+$/, "").toLowerCase();
+  }
+
+  function renderQuickSources(rootItems) {
+    const wrap = $("#quick-sources");
+    const chips = $("#quick-chips");
+    if (!wrap || !chips) return;
+    const all = state.quickSources || [];
+    const existing = new Set((rootItems || []).map((it) => normLocalPath(it.raw)));
+    const avail = all.filter((item) => !existing.has(normLocalPath(item.path)));
+    chips.innerHTML = "";
+    if (!avail.length) {
+      wrap.classList.add("hidden");
+      return;
+    }
+    wrap.classList.remove("hidden");
+    for (const item of avail) {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "quick-chip";
+      const icon = item.kind === "smb" ? "🌐" : (item.kind === "cloud_local" ? "☁" : "🖼");
+      btn.textContent = `➕ ${icon} ${item.label}`;
+      btn.title = item.path;
+      btn.addEventListener("click", async () => {
+        btn.disabled = true;
+        try {
+          const added = await api("/api/roots/add", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ path: item.path }),
+          });
+          toast(`Đã thêm: ${added.path}`);
+          await loadState();
+        } catch (e) {
+          toast(e.message, "err");
+          btn.disabled = false;
+        }
+      });
+      chips.appendChild(btn);
+    }
+  }
+
+  async function loadQuickSources() {
+    try {
+      const res = await api("/api/sources/quick");
+      state.quickSources = Array.isArray(res.items) ? res.items : [];
+    } catch {
+      state.quickSources = [];
+    }
+    const cfg = (state.data && state.data.config) || {};
+    const roots = cfg.root_items || (cfg.image_roots || []).map((r) => ({ raw: r, display: r, kind: "local" }));
+    renderQuickSources(roots);
+  }
+
   function renderRoots(rootItems) {
     const ul = $("#root-list");
     ul.innerHTML = "";
     if (!rootItems.length) {
-      ul.innerHTML = '<li class="root-empty">Chưa có thư mục ảnh nào. Hãy bấm “Thêm thư mục…” hoặc “Google Drive / OneDrive (API)”.</li>';
-      return;
+      ul.innerHTML = '<li class="root-empty">Chưa có thư mục ảnh nào. Hãy bấm “➕ Thêm thư mục…” hoặc chọn nhanh gợi ý bên dưới.</li>';
+    } else {
+      for (const item of rootItems) {
+        const li = document.createElement("li");
+        li.className = "root-item";
+        const badge = item.kind === "gdrive" ? "☁ Drive"
+          : (item.kind === "onedrive" ? "☁ OneDrive"
+            : (item.kind === "smb" ? "🌐 SMB" : "📁 Local"));
+        li.innerHTML = `<div class="root-info"><span class="root-badge">${badge}</span><span class="root-path"></span></div>`;
+        li.querySelector(".root-path").textContent = item.display || item.raw;
+        const btn = document.createElement("button");
+        btn.className = "btn-ghost btn-xs";
+        btn.textContent = "Gỡ";
+        btn.addEventListener("click", async () => {
+          await api("/api/roots/remove", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ path: item.raw }) });
+          await loadState();
+        });
+        li.appendChild(btn);
+        ul.appendChild(li);
+      }
     }
-    for (const item of rootItems) {
-      const li = document.createElement("li");
-      li.className = "root-item";
-      const badge = item.kind === "gdrive" ? "☁ Drive"
-        : (item.kind === "onedrive" ? "☁ OneDrive"
-          : (item.kind === "smb" ? "🌐 SMB" : "📁 Local"));
-      li.innerHTML = `<div class="root-info"><span class="root-badge">${badge}</span><span class="root-path"></span></div>`;
-      li.querySelector(".root-path").textContent = item.display || item.raw;
-      const btn = document.createElement("button");
-      btn.className = "btn-ghost btn-xs";
-      btn.textContent = "Gỡ";
-      btn.addEventListener("click", async () => {
-        await api("/api/roots/remove", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ path: item.raw }) });
-        await loadState();
-      });
-      li.appendChild(btn);
-      ul.appendChild(li);
-    }
+    if (state.quickSources === null) loadQuickSources();
+    else renderQuickSources(rootItems);
   }
 
   function renderModels(presets, cfg, eng) {
@@ -794,18 +852,42 @@
       for (const f of res.folders) {
         const row = document.createElement("div");
         row.className = "cloud-item";
-        row.innerHTML = `<div><b>${f.label}</b><div class="mono-small">${f.path}</div></div>`;
-        const btn = document.createElement("button");
-        btn.className = "btn-secondary btn-xs";
-        btn.textContent = "Chọn thư mục con…";
-        btn.addEventListener("click", async () => {
-          const picked = await api("/api/dialog/folder", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ title: f.label, initialdir: f.path }) });
-          const target = picked.path || f.path;
-          await api("/api/roots/add", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ path: target }) });
-          toast(`Đã thêm ${target}`);
+        const info = document.createElement("div");
+        const title = document.createElement("b");
+        title.textContent = f.label;
+        const sub = document.createElement("div");
+        sub.className = "mono-small";
+        sub.textContent = f.path;
+        info.appendChild(title);
+        info.appendChild(sub);
+
+        const actions = document.createElement("div");
+        actions.className = "cloud-item-actions";
+
+        const btnNow = document.createElement("button");
+        btnNow.className = "btn-primary btn-xs";
+        btnNow.textContent = "➕ Thêm ngay";
+        btnNow.addEventListener("click", async () => {
+          await api("/api/roots/add", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ path: f.path }) });
+          toast(`Đã thêm ${f.path}`);
           await loadState();
         });
-        row.appendChild(btn);
+
+        const btnSub = document.createElement("button");
+        btnSub.className = "btn-secondary btn-xs";
+        btnSub.textContent = "📂 Chọn thư mục con…";
+        btnSub.addEventListener("click", async () => {
+          const picked = await api("/api/dialog/folder", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ title: f.label, initialdir: f.path }) });
+          if (!picked.path) return;
+          await api("/api/roots/add", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ path: picked.path }) });
+          toast(`Đã thêm ${picked.path}`);
+          await loadState();
+        });
+
+        actions.appendChild(btnNow);
+        actions.appendChild(btnSub);
+        row.appendChild(info);
+        row.appendChild(actions);
         list.appendChild(row);
       }
     } catch (e) { list.textContent = e.message; }

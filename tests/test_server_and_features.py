@@ -200,6 +200,13 @@ def test_fastapi_server_endpoints(tmp_path, library, fake_embedder, monkeypatch)
     assert cs_res.status_code == 200
     assert "gdrive" in cs_res.json() and "onedrive" in cs_res.json()
 
+    qs_res = client.get("/api/sources/quick")
+    assert qs_res.status_code == 200
+    qs_items = qs_res.json()["items"]
+    assert isinstance(qs_items, list)
+    for it in qs_items:
+        assert {"label", "path", "kind", "already_added"} <= set(it.keys())
+
     gd_res = client.post(
         "/api/cloud/google/client",
         data={"raw_json": json.dumps({"installed": {"client_id": "abc.apps.googleusercontent.com", "client_secret": "xyz"}})},

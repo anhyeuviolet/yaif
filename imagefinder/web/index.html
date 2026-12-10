@@ -198,7 +198,7 @@
               <div class="empty-state" id="results-empty">
                 <div class="empty-art">✦</div>
                 <h3>Tìm mọi khoảnh khắc trong thư viện của bạn</h3>
-                <p>Nhập mô tả, kéo thả ảnh hoặc dán từ clipboard (Ctrl+V). Hỗ trợ tìm trên máy, NAS SMB và Google Drive.</p>
+                <p>Nhập mô tả, kéo thả ảnh hoặc dán từ clipboard (Ctrl+V). Hỗ trợ tìm trên máy, ổ mạng NAS (SMB) và thư mục đám mây.</p>
               </div>
             </div>
           </div>
@@ -238,7 +238,7 @@
           <header class="page-header">
             <div>
               <h1>Thư viện & Nguồn ảnh</h1>
-              <p>Quản lý thư mục cục bộ, ổ mạng NAS (SMB), thư mục đồng bộ và Google Drive API.</p>
+              <p>Thêm thư mục ảnh trên máy, ổ mạng NAS (SMB) hoặc thư mục OneDrive / Google Drive đang đồng bộ.</p>
             </div>
             <div class="header-actions">
               <button class="btn-primary" id="btn-start-index">▶ Cập nhật index</button>
@@ -250,17 +250,22 @@
             <div class="card-head">
               <h3>1. Danh sách thư mục / nguồn ảnh</h3>
               <div class="btn-row">
-                <button class="btn-secondary btn-sm" id="btn-add-folder">➕ Thêm thư mục…</button>
+                <button class="btn-accent btn-sm" id="btn-add-folder">➕ Thêm thư mục…</button>
                 <button class="btn-secondary btn-sm" id="btn-add-smb">🌐 Ổ mạng SMB…</button>
-                <button class="btn-secondary btn-sm" id="btn-add-cloud-local">☁ Cloud đồng bộ</button>
-                <button class="btn-accent btn-sm" id="btn-open-cloud-api">🔗 Google Drive / OneDrive (API)</button>
+                <button class="btn-secondary btn-sm" id="btn-add-cloud-local">☁ Thư mục Cloud trên máy</button>
+                <button class="btn-ghost btn-sm" id="btn-open-cloud-api">🔗 Cloud API (Nâng cao)</button>
                 <button class="btn-ghost btn-sm" id="btn-open-legacy">📦 Nhập bản cũ…</button>
               </div>
             </div>
 
             <ul class="root-list" id="root-list">
-              <li class="root-empty">Chưa có thư mục ảnh nào. Hãy bấm “Thêm thư mục…” hoặc “Google Drive API”.</li>
+              <li class="root-empty">Chưa có thư mục ảnh nào. Hãy bấm “➕ Thêm thư mục…” hoặc chọn nhanh gợi ý bên dưới.</li>
             </ul>
+
+            <div class="quick-sources hidden" id="quick-sources">
+              <span class="quick-sources-label">Gợi ý thêm nhanh trên máy bạn:</span>
+              <div class="quick-chips" id="quick-chips"></div>
+            </div>
 
             <!-- Local cloud suggestions dropdown -->
             <div class="subpanel hidden" id="local-cloud-panel">
@@ -569,6 +574,9 @@
         <button class="btn-ghost btn-xs modal-close">✕</button>
       </div>
       <div class="modal-body">
+        <div class="cloud-tip">
+          💡 <b>Mẹo:</b> Nếu máy bạn đã cài <b>OneDrive</b> hoặc <b>Google Drive for Desktop</b>, dùng nút <b>«☁ Thư mục Cloud trên máy»</b> sẽ đơn giản hơn nhiều và không cần tạo OAuth Client.
+        </div>
         <div class="cloud-tabs">
           <button type="button" class="cloud-tab active" data-scheme="gdrive">Google Drive</button>
           <button type="button" class="cloud-tab" data-scheme="onedrive">OneDrive (Microsoft 365)</button>

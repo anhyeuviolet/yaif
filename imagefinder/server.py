@@ -815,6 +815,46 @@ def create_app(cfg: Optional[Config] = None, index_dir: Optional[Path] = None,
         found = await asyncio.get_running_loop().run_in_executor(None, detect_cloud_folders)
         return {"folders": [{"label": lbl, "path": p} for lbl, p in found]}
 
+    @app.get("/api/sources/quick")
+    async def list_quick_sources():
+        from .clouddrives import detect_cloud_folders
+
+        def norm_key(p: str) -> str:
+            return os.path.normcase(os.path.normpath(p))
+
+        def detect() -> List[dict]:
+            candidates: List[dict] = []
+            seen = set()
+
+            def add_cand(label: str, p: str, kind: str) -> None:
+                if not p:
+                    return
+                np = os.path.normpath(p)
+                k = os.path.normcase(np)
+                if k in seen:
+                    return
+                seen.add(k)
+                candidates.append({"label": label, "path": np, "kind": kind})
+
+            pic = Path.home() / "Pictures"
+            if pic.is_dir():
+                add_cand("Pictures", str(pic), "local")
+            for lbl, p in detect_cloud_folders():
+                add_cand(lbl, p, "cloud_local")
+            for letter, remote in netdrive.mapped_drives():
+                add_cand(f"{letter} → {remote}", remote, "smb")
+            return candidates
+
+        candidates = await asyncio.get_running_loop().run_in_executor(None, detect)
+        existing = {norm_key(r) for r in state.cfg.image_roots if not is_cloud(r)}
+        items = []
+        for c in candidates:
+            added = norm_key(c["path"]) in existing or any(
+                same_root(r, c["path"]) for r in state.cfg.image_roots
+            )
+            items.append({**c, "already_added": added})
+        return {"items": items}
+
     @app.get("/api/network/mapped")
     async def list_mapped_network():
         mapped = await asyncio.get_running_loop().run_in_executor(None, netdrive.mapped_drives)
