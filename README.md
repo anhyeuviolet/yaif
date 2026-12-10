@@ -13,6 +13,10 @@
 [![AI](https://img.shields.io/badge/CLIP%20%C2%B7%20SigLIP%202%20%C2%B7%20YOLOv8%20%C2%B7%20FAISS-8b5cf6?style=for-the-badge)](imagefinder/models.py)
 [![License: AGPL-3.0](https://img.shields.io/badge/License-AGPL--3.0-blue?style=for-the-badge)](LICENSE)
 
+<p>
+  <strong>🇻🇳 Tiếng Việt</strong> &middot; <a href="README.en.md">🇬🇧 English</a>
+</p>
+
 </div>
 
 ---
@@ -30,10 +34,10 @@
 <td width="50%" valign="top">
 
 ### Desktop Studio gọn & mượt
-- **1 cửa sổ duy nhất**: chạy trên `pywebview` (WebView2 native) hoặc tự fallback sang Edge/Chrome `--app=`, không mở tab trình duyệt rườm rà.
+- **1 cửa sổ duy nhất**: chạy trên `pywebview` (WebView2 native) hoặc tự fallback sang Edge/Chrome `--app=`, đồng bộ icon trên thanh tiêu đề, taskbar & khay hệ thống.
 - **Khay hệ thống & Autostart**: thu nhỏ xuống System Tray (`pystray`), tự khởi động cùng Windows qua `HKCU` không cần quyền Admin.
-- **Darkroom / Light Theme**: giao diện studio tối ưu cho xem ảnh, hỗ trợ phím tắt Lightbox (`←` `→` `Esc`), dán ảnh `Ctrl+V` hoặc kéo thả mọi nơi.
-- **Tiến độ real-time**: thanh trạng thái SSE nổi hiển thị tốc độ (`ảnh/s`), ETA và log trực tiếp kể cả khi đang tìm kiếm.
+- **Darkroom / Light Theme**: giao diện studio co giãn linh hoạt theo kích thước cửa sổ, phím tắt Lightbox (`←` `→` `Esc`), dán ảnh `Ctrl+V` hoặc kéo thả mọi nơi.
+- **Tiến độ real-time & Tự cập nhật 1 chạm**: thanh trạng thái SSE nổi hiển thị tốc độ (`ảnh/s`), ETA, log trực tiếp và kiểm tra bản cập nhật từ GitHub Releases có xác thực `SHA-256`.
 
 </td>
 <td width="50%" valign="top">
@@ -50,10 +54,10 @@
 <td width="50%" valign="top">
 
 ### Đa nguồn dữ liệu (Local · NAS · Cloud)
-- **Ổ cục bộ & Đường dẫn dài**: hỗ trợ chuẩn `\\?\` cho đường dẫn `> 260` ký tự và tự xoay ảnh đúng chuẩn EXIF.
-- **NAS / Ổ mạng SMB**: kết nối UNC `\\server\share` qua `WNetAddConnection2W` không cần gán ký tự ổ, lưu mật khẩu an toàn trong **Windows Credential Manager**, tự kết nối lại khi khởi động, mất mạng giữa chừng tự lưu phần đã index.
-- **Cloud đồng bộ sẵn**: tự dò thư mục OneDrive, Google Drive for desktop, Dropbox; mặc định bỏ qua file *chỉ-trên-mây* (Files On-Demand) để không kéo hàng trăm GB về máy.
-- **Google Drive & OneDrive API trực tiếp**: đăng nhập OAuth 2.0 PKCE (không thêm SDK nặng), mã hoá token DPAPI, hỗ trợ cả tài khoản cá nhân & Microsoft 365 công ty, tự bỏ qua ảnh trùng với bản đồng bộ local và tải thumbnail tiết kiệm băng thông.
+- **Thêm nhanh 1 chạm & Đường dẫn dài**: tự gợi ý `Pictures`, thư mục Cloud đang đồng bộ và ổ NAS đã map; hỗ trợ chuẩn `\\?\` cho đường dẫn `> 260` ký tự và tự xoay ảnh đúng chuẩn EXIF.
+- **NAS / Ổ mạng SMB**: kết nối UNC `\\nas\library` qua `WNetAddConnection2W` không cần gán ký tự ổ, lưu mật khẩu an toàn trong **Windows Credential Manager**, tự kết nối lại khi khởi động, mất mạng giữa chừng tự lưu phần đã index.
+- **Cloud đồng bộ sẵn**: dùng nút **☁ Thư mục Cloud trên máy** để tự dò OneDrive, Google Drive for desktop, Dropbox; mặc định bỏ qua file *chỉ-trên-mây* (Files On-Demand) để không kéo hàng trăm GB về máy.
+- **Cloud API (Nâng cao)**: tuỳ chọn kết nối trực tiếp Google Drive API & OneDrive (Microsoft Graph) qua OAuth 2.0 PKCE + mã hoá token DPAPI cho nhu cầu nâng cao.
 
 </td>
 <td width="50%" valign="top">
@@ -77,6 +81,7 @@ flowchart LR
     UI["Desktop Studio UI (HTML/CSS/JS)"] <-->|REST + SSE| API["FastAPI Backend (127.0.0.1)"]
     Shell["Desktop Shell (WebView2 / Edge App Mode + Tray)"] --> UI
     API --> Search["SearchEngine (CLIP / SigLIP 2 + YOLO + FAISS)"]
+    API --> Updater["Auto-Updater (GitHub Releases + SHA-256)"]
     API --> Cache["ThumbCache (WebP & Cloud LRU)"]
     API -->|Spawn + @@Events| Worker["Worker Subprocess (indexer / doctor)"]
     Worker --> Store["VectorStore (FAISS + JSONL + IndexLock)"]
@@ -137,21 +142,25 @@ Sau đó vào **Cài đặt & Model › Thiết bị** chọn `auto` hoặc `cud
 
 ---
 
-## Kết nối Google Drive, OneDrive & Ổ mạng
+## Kết nối Ổ mạng NAS, Cloud đồng bộ & Cloud API
 
-### Google Drive & OneDrive API (trực tiếp, không cần cài app đồng bộ)
-1. Trong **Thư viện & Nguồn › 🔗 Google Drive / OneDrive (API)**:
+### 1. Ổ mạng NAS / SMB
+- Dùng **🌐 Ổ mạng SMB…** để nhập `\\nas\library` (hoặc chọn nhanh từ ổ đã map `Z:` trong mục gợi ý).
+- Mật khẩu lưu vào **Windows Credential Manager**, không nằm trong file INI. Có nút **Ngắt & xoá mật khẩu** ngay trong hộp thoại khi cần đổi tài khoản.
+- Nếu trước đây bạn từng index qua ổ map `Z:\`, app tự nhận diện và đề nghị **Remap** sang `\\nas\library` để không phải index lại.
+
+### 2. Thư mục Cloud đang đồng bộ trên máy (Khuyên dùng)
+- Nếu bạn đã cài **OneDrive**, **Google Drive for desktop** hoặc **Dropbox**, bấm **☁ Thư mục Cloud trên máy** (hoặc chọn chip gợi ý dưới danh sách nguồn) → **➕ Thêm ngay** hoặc chọn thư mục con.
+- Không cần tạo OAuth Client trên Cloud Console; app tự bỏ qua file *chỉ-trên-mây* (Files On-Demand) để tránh tải tràn ổ cứng.
+
+### 3. Cloud API (Nâng cao — không cần cài app đồng bộ)
+1. Trong **Thư viện & Nguồn › 🔗 Cloud API (Nâng cao)**:
    - **Google Drive**: nhập file `client_secret_*.json` (OAuth Desktop app đã bật Google Drive API) hoặc Client ID/Secret.
    - **OneDrive (Microsoft 365)**: nhập Application (client) ID từ Microsoft Entra (Public client, redirect `http://localhost`, quyền `Files.Read` + `offline_access`).
 2. Bấm **🔑 Đăng nhập tài khoản mới** → duyệt thư mục **My Drive / Shared drives / OneDrive** → **Thêm thư mục đang mở vào thư viện**.
 
 > [!TIP]
-> Token được mã hoá bằng **Windows DPAPI** (`CryptProtectData`) theo tài khoản Windows của bạn. Nếu mất mạng hoặc token hết hạn lúc index, app tự giữ nguyên dữ liệu cũ (không xoá nhầm ảnh khỏi index), và tự bỏ qua các file đã có bản đồng bộ trên đĩa.
-
-### Ổ mạng NAS / SMB
-- Dùng **🌐 Ổ mạng SMB…** để nhập `\\nas\photos` (hoặc chọn từ ổ đã map `Z:`).
-- Mật khẩu lưu vào **Windows Credential Manager**, không nằm trong file INI. Có nút **Ngắt & xoá mật khẩu** ngay trong hộp thoại khi cần đổi tài khoản.
-- Nếu trước đây bạn từng index qua ổ map `Z:\`, app tự nhận diện và đề nghị **Remap** sang `\\server\share` để không phải index lại.
+> Token Cloud API được mã hoá bằng **Windows DPAPI** (`CryptProtectData`) theo tài khoản Windows của bạn. Nếu mất mạng hoặc token hết hạn lúc index, app tự giữ nguyên dữ liệu cũ (không xoá nhầm ảnh khỏi index), và tự bỏ qua các file đã có bản đồng bộ trên đĩa.
 
 ---
 
@@ -161,13 +170,13 @@ Chạy bằng `.venv\Scripts\python.exe -m imagefinder <lệnh>` (hoặc `ImageF
 
 ```bat
 python -m imagefinder                                  # Mở Desktop App
-python -m imagefinder index  --root D:\Anh --out index --mode both
+python -m imagefinder index  --root D:\Assets --out index --mode both --yolo-model yolov8s-oiv7.pt
 python -m imagefinder search --index index --port 7860 --open-browser
 python -m imagefinder doctor check  --index index
 python -m imagefinder doctor repair --index index [--prune-missing]
 python -m imagefinder doctor verify --index index [--fix] [--device cpu]
 python -m imagefinder doctor import --from D:\ImageFinder_cu [--copy] [--index <đích>]
-python -m imagefinder doctor remap  --index index --from Z:\ --to \\nas\photos
+python -m imagefinder doctor remap  --index index --from Z:\ --to \\nas\library
 ```
 
 ---
@@ -183,6 +192,7 @@ python -m imagefinder doctor remap  --index index --from Z:\ --to \\nas\photos
 | Mật khẩu NAS & Token Cloud | Windows Credential Manager (`CredWriteW`) & DPAPI (`CryptProtectData`) | Không |
 | Chỉ 1 phiên chạy | Mutex `Local\` + socket loopback `127.0.0.1` | Không |
 | Đường dẫn dài > 260 ký tự | Tiền tố Win32 `\\?\` (không cần sửa Registry HKLM) | Không |
+| Tự động cập nhật | Tải vào `%LOCALAPPDATA%\ImageFinder\tmp`, xác thực SHA-256, cài đè per-user | Không |
 
 ---
 
@@ -213,7 +223,7 @@ imagefinder/
   winutil.py                 Quản lý tiến trình con, SingleInstance, cổng trống
 packaging/                   PyInstaller spec, script tải model
 installer/                   Inno Setup script (Tiếng Việt + Tiếng Anh)
-tests/                       Bộ kiểm thử pytest (140+ test cases, không cần torch)
+tests/                       Bộ kiểm thử pytest (149+ test cases, không cần torch)
 ```
 
 <details>
