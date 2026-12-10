@@ -155,7 +155,8 @@ class DesktopController:
             try:
                 import webview
                 kw = {"directory": initialdir} if (initialdir and os.path.isdir(initialdir)) else {}
-                res = self.window.create_file_dialog(webview.FOLDER_DIALOG, **kw)
+                dlg = webview.FileDialog.FOLDER if hasattr(webview, "FileDialog") else webview.FOLDER_DIALOG
+                res = self.window.create_file_dialog(dlg, **kw)
                 if res and len(res) > 0:
                     return str(res[0])
                 return ""
@@ -168,8 +169,9 @@ class DesktopController:
         if self.window is not None:
             try:
                 import webview
+                dlg = webview.FileDialog.OPEN if hasattr(webview, "FileDialog") else webview.OPEN_DIALOG
                 res = self.window.create_file_dialog(
-                    webview.OPEN_DIALOG,
+                    dlg,
                     allow_multiple=False,
                     file_types=("JSON (*.json)", "All files (*.*)"),
                 )

@@ -726,17 +726,107 @@ def _add_crops(it: _Loaded, boxes, min_ratio: float, prep, out_t: list, out_r: l
 # CLI
 # ---------------------------------------------------------------------------
 def _watch_stdin(stop: threading.Event) -> None:
-    def worker():
+    """Theo dõi lệnh STOP trên stdin mà không giữ ReadFile chặn khi nạp DLL trên Windows."""
+    if sys.stdin is None:
+        return
+    try:
+        if sys.stdin.isatty():
+            return
+        fd = sys.stdin.fileno()
+    except Exception:
+        return
+
+    def _handle_line(line: str) -> bool:
+        if line.strip().upper() == "STOP":
+            log("Nhận lệnh dừng — đang lưu phần đã xử lý...")
+            stop.set()
+            return True
+        return False
+
+    def _drain_lines(buf: bytearray) -> bool:
+        while True:
+            nl = buf.find(b"\n")
+            if nl < 0:
+                break
+            raw = bytes(buf[:nl])
+            del buf[:nl + 1]
+            if _handle_line(raw.decode("utf-8", errors="replace")):
+                return True
+        if buf.strip().upper() == b"STOP":
+            return _handle_line(buf.decode("utf-8", errors="replace"))
+        return False
+
+    def worker() -> None:
         try:
-            for line in sys.stdin:
-                if line.strip().upper() == "STOP":
-                    log("Nhận lệnh dừng — đang lưu phần đã xử lý...")
-                    stop.set()
+            if os.name == "nt":
+                import ctypes
+                import msvcrt
+                from ctypes import wintypes
+
+                k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+                k32.GetFileType.argtypes = [wintypes.HANDLE]
+                k32.GetFileType.restype = wintypes.DWORD
+                k32.PeekNamedPipe.argtypes = [
+                    wintypes.HANDLE,
+                    wintypes.LPVOID,
+                    wintypes.DWORD,
+                    ctypes.POINTER(wintypes.DWORD),
+                    ctypes.POINTER(wintypes.DWORD),
+                    ctypes.POINTER(wintypes.DWORD),
+                ]
+                k32.PeekNamedPipe.restype = wintypes.BOOL
+
+                handle = msvcrt.get_osfhandle(fd)
+                ftype = k32.GetFileType(handle)
+                if ftype == 3:  # FILE_TYPE_PIPE
+                    avail = wintypes.DWORD(0)
+                    buf = bytearray()
+                    while not stop.is_set():
+                        if not k32.PeekNamedPipe(handle, None, 0, None, ctypes.byref(avail), None):
+                            return
+                        if avail.value == 0:
+                            time.sleep(0.15)
+                            continue
+                        chunk = os.read(fd, min(4096, int(avail.value)))
+                        if not chunk:
+                            return
+                        buf.extend(chunk)
+                        if _drain_lines(buf):
+                            return
+                    return
+                if ftype == 1:  # FILE_TYPE_DISK
+                    buf = bytearray()
+                    while not stop.is_set():
+                        chunk = os.read(fd, 4096)
+                        if not chunk:
+                            if buf:
+                                _handle_line(buf.decode("utf-8", errors="replace"))
+                            return
+                        buf.extend(chunk)
+                        if _drain_lines(buf):
+                            return
+                    return
+                return
+
+            import select
+
+            buf = bytearray()
+            while not stop.is_set():
+                ready, _, _ = select.select([fd], [], [], 0.2)
+                if not ready:
+                    continue
+                chunk = os.read(fd, 4096)
+                if not chunk:
+                    if buf:
+                        _handle_line(buf.decode("utf-8", errors="replace"))
+                    return
+                buf.extend(chunk)
+                if _drain_lines(buf):
                     return
         except Exception:
             pass
-    if sys.stdin is not None and not sys.stdin.isatty():
-        threading.Thread(target=worker, daemon=True).start()
+
+    threading.Thread(target=worker, daemon=True, name="stdin-watch").start()
 
 
 class _Lazy:
@@ -780,11 +870,11 @@ def main(argv: Optional[List[str]] = None) -> int:
     paths.setup_runtime_env()
     a = build_parser().parse_args(argv)
     stop = threading.Event()
-    _watch_stdin(stop)
 
     from .models import ClipEmbedder, Detector, configure_threads
 
     configure_threads(a.workers)
+    _watch_stdin(stop)
     opts = Options(mode=a.mode, batch_size=a.batch_size, workers=a.workers, prune=not a.no_prune,
                    det_conf=a.det_conf, det_iou=a.det_iou, det_imgsz=a.det_imgsz,
                    min_box_ratio=a.min_box_ratio, model=a.clip_model, pretrained=a.clip_pretrained,

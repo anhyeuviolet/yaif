@@ -277,3 +277,97 @@ def test_uvicorn_starts_with_none_stdio(tmp_path, monkeypatch):
     finally:
         paths.is_portable.cache_clear()
         paths.data_dir.cache_clear()
+
+
+def test_watch_stdin_pipe_stop_nonblocking():
+    import subprocess
+    import threading
+
+    from imagefinder import winutil
+
+    code = (
+        "import threading, sys; "
+        "from imagefinder.indexer import _watch_stdin; "
+        "ev = threading.Event(); "
+        "_watch_stdin(ev); "
+        "import numpy; "
+        "print('READY', flush=True); "
+        "ok = ev.wait(5.0); "
+        "print('STOPPED' if ok else 'TIMEOUT', flush=True); "
+        "sys.exit(0 if ok else 2)"
+    )
+    proc = subprocess.Popen(
+        [sys.executable, "-X", "utf8", "-u", "-c", code],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        env=winutil.child_env(),
+        **winutil.hidden_popen_kwargs(),
+    )
+    lines = []
+
+    def reader():
+        for raw in iter(proc.stdout.readline, b""):
+            lines.append(raw.decode("utf-8", "replace").strip())
+
+    t = threading.Thread(target=reader, daemon=True)
+    t.start()
+    try:
+        import time
+
+        deadline = time.time() + 10.0
+        while "READY" not in lines and t.is_alive() and time.time() < deadline:
+            time.sleep(0.05)
+        assert "READY" in lines, f"Child stalled before READY: {lines}"
+        proc.stdin.write(b"STOP\n")
+        proc.stdin.flush()
+        rc = proc.wait(timeout=5)
+        t.join(timeout=2)
+        assert rc == 0
+        assert "STOPPED" in lines
+    finally:
+        if proc.stdin:
+            try:
+                proc.stdin.close()
+            except OSError:
+                pass
+        if proc.poll() is None:
+            winutil.terminate_tree(proc)
+
+
+def test_spawn_index_with_open_stdin_completes(tmp_path):
+    import threading
+
+    from imagefinder import winutil
+
+    empty_dir = tmp_path / "empty_pics"
+    empty_dir.mkdir()
+    out_dir = tmp_path / "idx"
+
+    proc = winutil.spawn(
+        "index",
+        ["--root", str(empty_dir), "--out", str(out_dir), "--mode", "global"],
+        stdin=True,
+    )
+    lines = []
+
+    def reader():
+        for raw in iter(proc.stdout.readline, b""):
+            lines.append(raw.decode("utf-8", "replace").strip())
+
+    t = threading.Thread(target=reader, daemon=True)
+    t.start()
+    try:
+        t.join(timeout=15)
+        assert not t.is_alive(), f"Indexer hung with open stdin pipe; partial lines={lines}"
+        rc = proc.wait(timeout=5)
+        assert rc == 0
+        assert "@@DONE 0 0" in lines
+    finally:
+        if proc.stdin:
+            try:
+                proc.stdin.close()
+            except OSError:
+                pass
+        if proc.poll() is None:
+            winutil.terminate_tree(proc)
