@@ -4,6 +4,7 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>Yet Another Image Finder</title>
+  <link rel="icon" type="image/x-icon" href="/assets/icon.ico" />
   <link rel="icon" type="image/png" href="/assets/icon.png" />
   <link rel="stylesheet" href="/static/app.css" />
 </head>
@@ -13,27 +14,27 @@
     <aside class="sidebar">
       <div class="brand">
         <img src="/assets/icon.png" alt="Logo" class="brand-logo" onerror="this.style.display='none'" />
-        <div>
+        <div class="brand-text">
           <div class="brand-name">Yet Another Image Finder</div>
           <div class="brand-ver" id="brand-ver">v3.0.0</div>
         </div>
       </div>
 
       <nav class="nav">
-        <button class="nav-item active" data-tab="search">
-          <span class="nav-ico">⌕</span><span>Tìm kiếm</span>
+        <button class="nav-item active" data-tab="search" title="Tìm kiếm">
+          <span class="nav-ico">⌕</span><span class="nav-label">Tìm kiếm</span>
         </button>
-        <button class="nav-item" data-tab="library">
-          <span class="nav-ico">▤</span><span>Thư viện & Nguồn</span>
+        <button class="nav-item" data-tab="library" title="Thư viện & Nguồn">
+          <span class="nav-ico">▤</span><span class="nav-label">Thư viện & Nguồn</span>
         </button>
-        <button class="nav-item" data-tab="maintenance">
-          <span class="nav-ico">⚙</span><span>Bảo trì index</span>
+        <button class="nav-item" data-tab="maintenance" title="Bảo trì index">
+          <span class="nav-ico">⚙</span><span class="nav-label">Bảo trì index</span>
         </button>
-        <button class="nav-item" data-tab="settings">
-          <span class="nav-ico">◈</span><span>Cài đặt & Model</span>
+        <button class="nav-item" data-tab="settings" title="Cài đặt & Model">
+          <span class="nav-ico">◈</span><span class="nav-label">Cài đặt & Model</span>
         </button>
-        <button class="nav-item" data-tab="logs">
-          <span class="nav-ico">⌘</span><span>Nhật ký</span>
+        <button class="nav-item" data-tab="logs" title="Nhật ký">
+          <span class="nav-ico">⌘</span><span class="nav-label">Nhật ký</span>
         </button>
       </nav>
 
@@ -50,7 +51,7 @@
           <div class="pill-model" id="sb-model">ViT-B-32</div>
         </div>
         <button class="btn-ghost btn-sm full-w" id="btn-theme" title="Đổi giao diện Sáng / Tối">
-          ◐ Đổi giao diện
+          ◐ <span class="theme-label">Đổi giao diện</span>
         </button>
       </div>
     </aside>
@@ -94,12 +95,12 @@
                 <label for="txt-query">Mô tả bằng chữ</label>
                 <span class="lang-badge" id="lang-badge">EN</span>
               </div>
-              <input type="text" id="txt-query" class="input" placeholder="vd: mèo ngồi trên sofa, red car, hoá đơn..." />
+              <input type="text" id="txt-query" class="input" placeholder="vd: ghế gỗ, đèn trần, wooden chair, interior..." />
             </div>
 
             <div class="field-group">
               <label for="txt-negative">Loại trừ (Negative prompt)</label>
-              <input type="text" id="txt-negative" class="input input-sm" placeholder="vd: chữ, mờ, người, watermark..." />
+              <input type="text" id="txt-negative" class="input input-sm" placeholder="vd: chữ, mờ, watermark, nền rối..." />
             </div>
 
             <div class="field-group hidden" id="weight-group">
@@ -120,7 +121,7 @@
             </div>
 
             <!-- Filters -->
-            <details class="filter-box" open>
+            <details class="filter-box">
               <summary>Bộ lọc & Nguồn</summary>
               <div class="filter-body">
                 <div class="field-group">
@@ -135,7 +136,7 @@
 
                 <div class="field-group">
                   <label for="flt-folder">Lọc thư mục con</label>
-                  <input type="text" id="flt-folder" class="input input-sm" placeholder="vd: DaLat hoặc 2025\Wedding" />
+                  <input type="text" id="flt-folder" class="input input-sm" placeholder="vd: interior hoặc assets\2026" />
                 </div>
 
                 <div class="field-group" id="flt-label-group">
@@ -172,9 +173,11 @@
               </div>
             </details>
 
-            <button class="btn-primary full-w" id="btn-search">
-              ⌕ Tìm ảnh
-            </button>
+            <div class="query-submit-bar">
+              <button class="btn-primary full-w" id="btn-search">
+                ⌕ Tìm ảnh
+              </button>
+            </div>
           </div>
 
           <!-- Results Area -->
@@ -374,7 +377,7 @@
               </div>
               <div class="field-group">
                 <label for="remap-to">Đường dẫn mới</label>
-                <input type="text" id="remap-to" class="input" placeholder="vd: \\nas\photos" />
+                <input type="text" id="remap-to" class="input" placeholder="vd: \\nas\library" />
               </div>
             </div>
             <button class="btn-secondary btn-sm" id="btn-doc-remap">Đổi đường dẫn</button>
@@ -540,7 +543,7 @@
         </div>
         <div class="field-group">
           <label for="smb-share">Đường dẫn UNC share</label>
-          <input type="text" id="smb-share" class="input" placeholder="\\nas\photos hoặc \\192.168.1.10\Anh" />
+          <input type="text" id="smb-share" class="input" placeholder="\\nas\library hoặc \\192.168.1.10\Assets" />
         </div>
         <div class="form-grid">
           <div class="field-group">

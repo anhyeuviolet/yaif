@@ -26,6 +26,94 @@ from .server import create_app, start_uvicorn_background
 from .winutil import SingleInstance, find_free_port
 
 
+_WIN_HICONS: List[int] = []
+
+
+def _set_windows_app_id() -> None:
+    """Gán AppUserModelID riêng để taskbar/mini-taskbar nhóm đúng cửa sổ và icon."""
+    if os.name != "nt":
+        return
+    try:
+        import ctypes
+        ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("YetAnotherImageFinder.Desktop")
+    except Exception:
+        pass
+
+
+def _apply_windows_icon(win, ico_path: Path) -> None:
+    """Áp icon cho cửa sổ pywebview (WinForms Form.Icon + Win32 WM_SETICON)."""
+    if os.name != "nt" or not ico_path.is_file():
+        return
+    form = None
+    for _ in range(100):
+        form = getattr(win, "native", None)
+        if form is not None:
+            try:
+                if form.Handle.ToInt64() != 0:
+                    break
+            except Exception:
+                break
+        time.sleep(0.05)
+    if form is None:
+        return
+
+    def apply_on_ui() -> None:
+        try:
+            import clr
+            clr.AddReference("System.Drawing")
+            from System.Drawing import Icon as NetIcon
+
+            form.ShowIcon = True
+            form.Icon = NetIcon(str(ico_path))
+        except Exception:
+            pass
+        try:
+            import ctypes
+            from ctypes import wintypes
+
+            u32 = ctypes.WinDLL("user32", use_last_error=True)
+            u32.GetSystemMetrics.argtypes = [ctypes.c_int]
+            u32.GetSystemMetrics.restype = ctypes.c_int
+            u32.LoadImageW.argtypes = [
+                wintypes.HINSTANCE,
+                wintypes.LPCWSTR,
+                wintypes.UINT,
+                ctypes.c_int,
+                ctypes.c_int,
+                wintypes.UINT,
+            ]
+            u32.LoadImageW.restype = wintypes.HANDLE
+            u32.SendMessageW.argtypes = [
+                wintypes.HWND,
+                wintypes.UINT,
+                wintypes.WPARAM,
+                wintypes.LPARAM,
+            ]
+            u32.SendMessageW.restype = wintypes.LPARAM
+
+            hwnd = wintypes.HWND(form.Handle.ToInt64())
+            if not _WIN_HICONS:
+                for sm_x, sm_y in ((49, 50), (11, 12)):  # SM_CXSMICON=49,50; SM_CXICON=11,12
+                    cx = u32.GetSystemMetrics(sm_x)
+                    cy = u32.GetSystemMetrics(sm_y)
+                    hicon = u32.LoadImageW(None, str(ico_path), 1, cx, cy, 0x0010)
+                    _WIN_HICONS.append(int(hicon) if hicon else 0)
+            for icon_type, hicon in enumerate(_WIN_HICONS):
+                if hicon:
+                    u32.SendMessageW(hwnd, 0x0080, icon_type, hicon)
+        except Exception:
+            pass
+
+    try:
+        if getattr(form, "InvokeRequired", False):
+            import System
+            form.Invoke(System.Action(apply_on_ui))
+        else:
+            apply_on_ui()
+    except Exception:
+        apply_on_ui()
+
+
 def _enable_dpi_awareness() -> None:
     if os.name != "nt":
         return
@@ -271,6 +359,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             inst.signal_existing()
         return 0
 
+    _set_windows_app_id()
     _enable_dpi_awareness()
     cfg = Config()
     port = find_free_port(cfg.port)
@@ -334,8 +423,12 @@ def main(argv: Optional[List[str]] = None) -> int:
 
                 win.events.closing += on_closing
                 ico = paths.bundle_dir() / "assets" / "icon.ico"
-                start_kw = {"icon": str(ico)} if (os.name != "nt" and ico.exists()) else {}
-                webview.start(**start_kw)
+                if os.name == "nt" and ico.is_file():
+                    win.events.shown += lambda: _apply_windows_icon(win, ico)
+                    webview.start(func=lambda: _apply_windows_icon(win, ico))
+                else:
+                    start_kw = {"icon": str(ico)} if ico.is_file() else {}
+                    webview.start(**start_kw)
                 ctrl.quit_app()
                 return 0
             except Exception as e:

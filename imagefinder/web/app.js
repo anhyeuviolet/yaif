@@ -91,8 +91,8 @@
     badge.textContent = isVi ? "VI / EN" : "EN";
     badge.classList.toggle("vi", isVi);
     $("#txt-query").placeholder = isVi
-      ? "vd: mèo ngồi trên sofa, hoá đơn tiền điện, hoàng hôn..."
-      : "vd: red car, cat on sofa, sunset on beach...";
+      ? "vd: ghế bành gỗ, đèn thả trần, mặt tiền hiện đại..."
+      : "vd: wooden armchair, pendant lamp, modern facade...";
 
     const modes = eng.modes || [];
     if (modes.length && !modes.includes(getActiveMode())) {
