@@ -1162,7 +1162,9 @@ def start_uvicorn_background(app: FastAPI, port: int) -> Tuple[object, threading
     """Khởi chạy uvicorn trên luồng nền, trả về (server, thread)."""
     import uvicorn
 
-    config = uvicorn.Config(app, host="127.0.0.1", port=port, log_level="warning", access_log=False)
+    config = uvicorn.Config(
+        app, host="127.0.0.1", port=port, log_level="warning", access_log=False, log_config=None
+    )
     server = uvicorn.Server(config)
     server.install_signal_handlers = lambda: None
     t = threading.Thread(target=server.run, daemon=True)
@@ -1170,6 +1172,8 @@ def start_uvicorn_background(app: FastAPI, port: int) -> Tuple[object, threading
     deadline = time.time() + 15.0
     while not server.started and t.is_alive() and time.time() < deadline:
         time.sleep(0.05)
+    if not server.started:
+        raise RuntimeError(f"Không khởi động được server nội bộ trên cổng {port}.")
     return server, t
 
 
@@ -1195,7 +1199,9 @@ def run_standalone(index_root: Path, device: str = "auto", topk: int = 24,
     app = create_app(cfg=cfg, index_dir=index_root, engine=engine, standalone=True)
     import uvicorn
 
-    config = uvicorn.Config(app, host="127.0.0.1", port=port, log_level="warning", access_log=False)
+    config = uvicorn.Config(
+        app, host="127.0.0.1", port=port, log_level="warning", access_log=False, log_config=None
+    )
     server = uvicorn.Server(config)
     t = threading.Thread(target=server.run, daemon=True)
     t.start()

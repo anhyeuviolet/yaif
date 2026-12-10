@@ -3,6 +3,7 @@
 import io
 import json
 import os
+import sys
 
 import faiss
 import numpy as np
@@ -214,3 +215,65 @@ def test_fastapi_server_endpoints(tmp_path, library, fake_embedder, monkeypatch)
     # Clear cache
     c_res = client.post("/api/cache/clear")
     assert c_res.status_code == 200 and c_res.json()["removed"] == 1
+
+
+def test_fix_console_encoding_handles_none_streams(tmp_path, monkeypatch):
+    from imagefinder import paths
+
+    monkeypatch.setenv("IMAGEFINDER_DATA_DIR", str(tmp_path))
+    paths.is_portable.cache_clear()
+    paths.data_dir.cache_clear()
+    old_stream = paths._LOG_STREAM
+    try:
+        monkeypatch.setattr(sys, "stdout", None)
+        monkeypatch.setattr(sys, "stderr", None)
+        paths.fix_console_encoding()
+        assert sys.stdout is not None
+        assert sys.stderr is not None
+        assert sys.stdout.isatty() is False
+        sys.stderr.write("Xin chào\n")
+        sys.stderr.flush()
+        log_file = tmp_path / "logs" / "desktop.log"
+        assert log_file.exists()
+        assert "Xin chào" in log_file.read_text(encoding="utf-8")
+    finally:
+        if paths._LOG_STREAM is not None and paths._LOG_STREAM is not old_stream:
+            try:
+                paths._LOG_STREAM.close()
+            except OSError:
+                pass
+            paths._LOG_STREAM = old_stream
+        paths.is_portable.cache_clear()
+        paths.data_dir.cache_clear()
+
+
+def test_uvicorn_starts_with_none_stdio(tmp_path, monkeypatch):
+    pytest.importorskip("uvicorn")
+    import httpx
+    from imagefinder import paths
+    from imagefinder.server import start_uvicorn_background
+    from imagefinder.winutil import find_free_port
+
+    monkeypatch.setenv("IMAGEFINDER_DATA_DIR", str(tmp_path))
+    paths.is_portable.cache_clear()
+    paths.data_dir.cache_clear()
+    try:
+        cfg = Config(tmp_path / "cfg.ini")
+        cfg.index_directory = str(tmp_path / "idx")
+        app = create_app(cfg=cfg, index_dir=tmp_path / "idx")
+        port = find_free_port(18800, span=200)
+        assert port is not None
+
+        monkeypatch.setattr(sys, "stdout", None)
+        monkeypatch.setattr(sys, "stderr", None)
+        server, thread = start_uvicorn_background(app, port)
+        try:
+            assert server.started is True
+            res = httpx.get(f"http://127.0.0.1:{port}/api/state", timeout=5.0)
+            assert res.status_code == 200
+        finally:
+            server.should_exit = True
+            thread.join(timeout=5)
+    finally:
+        paths.is_portable.cache_clear()
+        paths.data_dir.cache_clear()

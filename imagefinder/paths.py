@@ -25,6 +25,8 @@ from . import APP_NAME
 
 CONFIG_FILENAME = "imagefinder_config.ini"
 PORTABLE_MARKER = "portable.txt"
+_DESKTOP_LOG_MAX_BYTES = 2 * 1024 * 1024
+_LOG_STREAM = None
 
 
 def is_frozen() -> bool:
@@ -170,8 +172,36 @@ def setup_runtime_env() -> None:
             pass
 
 
+def _open_desktop_log():
+    """Mở file log UTF-8 khi chạy không có console (pythonw / PyInstaller GUI)."""
+    try:
+        log_path = logs_dir() / "desktop.log"
+        if log_path.exists() and log_path.stat().st_size > _DESKTOP_LOG_MAX_BYTES:
+            rotated = log_path.with_name("desktop.log.1")
+            try:
+                log_path.replace(rotated)
+            except OSError:
+                pass
+        return open(log_path, "a", encoding="utf-8", errors="replace", buffering=1)
+    except OSError:
+        return open(os.devnull, "w", encoding="utf-8", errors="replace")
+
+
 def fix_console_encoding() -> None:
-    """Đảm bảo in được tiếng Việt ra console/pipe trên Windows."""
+    """Đảm bảo có stdout/stderr hợp lệ (UTF-8) kể cả khi chạy bằng pythonw/GUI."""
+    global _LOG_STREAM
+    if sys.stdout is None or sys.stderr is None:
+        if _LOG_STREAM is not None and _LOG_STREAM not in (sys.stdout, sys.stderr):
+            try:
+                _LOG_STREAM.close()
+            except OSError:
+                pass
+        stream = _open_desktop_log()
+        _LOG_STREAM = stream
+        if sys.stdout is None:
+            sys.stdout = stream
+        if sys.stderr is None:
+            sys.stderr = stream
     for stream in (sys.stdout, sys.stderr):
         if stream is None:
             continue

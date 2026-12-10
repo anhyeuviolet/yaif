@@ -7,7 +7,8 @@ setlocal enabledelayedexpansion
 cd /d "%~dp0"
 
 set "PY="
-where py >nul 2>nul && set "PY=py -3"
+py -3.11 -c "import sys" >nul 2>nul && set "PY=py -3.11"
+if not defined PY ( where py >nul 2>nul && set "PY=py -3" )
 if not defined PY ( where python >nul 2>nul && set "PY=python" )
 if not defined PY (
   echo [LOI] Khong tim thay Python 3. Cai Python 3.11+ tu python.org, chon "Install for me only".
@@ -26,8 +27,7 @@ set "STAMP=.venv\.requirements.stamp"
 fc /b requirements.txt "%STAMP%" >nul 2>nul || set "FRESH=1"
 if defined FRESH (
   "%VPY%" -m pip install --upgrade pip wheel setuptools || goto :pipfail
-  "%VPY%" -m pip install --index-url https://download.pytorch.org/whl/cpu torch torchvision || goto :pipfail
-  "%VPY%" -m pip install -r requirements.txt || goto :pipfail
+  "%VPY%" -m pip install --extra-index-url https://download.pytorch.org/whl/cpu torch torchvision -r requirements.txt || goto :pipfail
   copy /y requirements.txt "%STAMP%" >nul
 )
 

@@ -114,8 +114,8 @@ Chọn trực tiếp trong tab **Cài đặt & Model** của ứng dụng:
 ### Cách 2: Chạy từ Source (Portable / Dev)
 Yêu cầu **Python 3.11+** (cài chế độ *Install for me only* là đủ, không cần Admin):
 
-- **Mở nhanh không hiện console:** chạy đúp `0.launcher.vbs`
-- **Tạo `.venv`, cài thư viện & mở app:** chạy `run_portable.bat`
+- **Tạo `.venv`, cài thư viện lần đầu & mở app:** chạy `run_portable.bat`
+- **Mở nhanh không hiện console (khi đã có `.venv`):** chạy đúp `ImageFinder.pyw` (hoặc `run_portable.bat`)
 
 Khi chạy từ source, file cấu hình `imagefinder_config.ini` và `index/` nằm ngay trong thư mục repo để giữ tương thích hoàn toàn với bản portable cũ.
 
