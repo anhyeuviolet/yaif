@@ -58,5 +58,5 @@ if ($LASTEXITCODE -ne 0) { throw "ISCC failed" }
 $setup = Join-Path $Root "dist\ImageFinder-Setup-$Version.exe"
 $hash = (Get-FileHash $setup -Algorithm SHA256).Hash.ToLowerInvariant()
 $sums = Join-Path $Root "dist\SHA256SUMS.txt"
-"$hash  $(Split-Path -Leaf $setup)" | Set-Content -Encoding utf8NoBOM $sums
+[System.IO.File]::WriteAllText($sums, "$hash  $(Split-Path -Leaf $setup)`n", (New-Object System.Text.UTF8Encoding $false))
 Write-Host "Xong: $setup (SHA256: $hash)"
