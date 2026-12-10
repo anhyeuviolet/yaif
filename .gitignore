@@ -27,6 +27,7 @@ app_profile/
 ultralytics/
 portable.txt
 .imagefinder.*
+.update_check.json
 image_finder_portable_cuda/
 
 # File tam

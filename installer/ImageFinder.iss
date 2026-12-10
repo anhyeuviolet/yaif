@@ -107,6 +107,11 @@ Source: "{#SourceDir}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs 
 [Dirs]
 Name: "{localappdata}\ImageFinder"
 
+[InstallDelete]
+; Dọn shortcut tên cũ "Image Finder" (v2.0.x) khi nâng cấp lên "Yet Another Image Finder"
+Type: files; Name: "{autoprograms}\Image Finder.lnk"
+Type: files; Name: "{autodesktop}\Image Finder.lnk"
+
 [Icons]
 Name: "{autoprograms}\{#AppName}"; Filename: "{app}\{#AppExe}"; WorkingDir: "{app}"; IconFilename: "{app}\{#AppExe}"
 Name: "{autodesktop}\{#AppName}"; Filename: "{app}\{#AppExe}"; WorkingDir: "{app}"; IconFilename: "{app}\{#AppExe}"; Tasks: desktopicon
@@ -115,15 +120,15 @@ Name: "{autodesktop}\{#AppName}"; Filename: "{app}\{#AppExe}"; WorkingDir: "{app
 ; Khởi động cùng Windows — cùng tên giá trị với nút bật/tắt trong app.
 Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; \
   ValueName: "{#AppRunName}"; ValueData: """{app}\{#AppExe}"" --autostart"; \
-  Flags: uninsdeletevalue; Tasks: autostart
+  Flags: uninsdeletevalue; Tasks: autostart; Check: ShouldWriteStartupIni
 ; Xoá cờ "Disabled" (nếu user từng tắt trong Task Manager) để lựa chọn mới có hiệu lực.
 Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run"; \
-  ValueType: none; ValueName: "{#AppRunName}"; Flags: deletevalue uninsdeletevalue; Tasks: autostart
+  ValueType: none; ValueName: "{#AppRunName}"; Flags: deletevalue uninsdeletevalue; Tasks: autostart; Check: ShouldWriteStartupIni
 
 [INI]
-Filename: "{localappdata}\ImageFinder\imagefinder_config.ini"; Section: "STARTUP"; Key: "start_minimized"; String: "true"
-Filename: "{localappdata}\ImageFinder\imagefinder_config.ini"; Section: "STARTUP"; Key: "start_search_server"; String: "{code:TaskFlag|autostart\web}"
-Filename: "{localappdata}\ImageFinder\imagefinder_config.ini"; Section: "STARTUP"; Key: "auto_index_on_start"; String: "{code:TaskFlag|autostart\index}"
+Filename: "{localappdata}\ImageFinder\imagefinder_config.ini"; Section: "STARTUP"; Key: "start_minimized"; String: "true"; Check: ShouldWriteStartupIni
+Filename: "{localappdata}\ImageFinder\imagefinder_config.ini"; Section: "STARTUP"; Key: "start_search_server"; String: "{code:TaskFlag|autostart\web}"; Check: ShouldWriteStartupIni
+Filename: "{localappdata}\ImageFinder\imagefinder_config.ini"; Section: "STARTUP"; Key: "auto_index_on_start"; String: "{code:TaskFlag|autostart\index}"; Check: ShouldWriteStartupIni
 
 [Run]
 Filename: "{app}\{#AppExe}"; Description: "{cm:LaunchApp}"; Flags: nowait postinstall skipifsilent
@@ -150,6 +155,22 @@ end;
 function WantsRelaunch(): Boolean;
 begin
   Result := ExpandConstant('{param:RELAUNCH|0}') = '1';
+end;
+
+function ShouldWriteStartupIni(): Boolean;
+begin
+  Result := not WantsRelaunch();
+end;
+
+function HasExistingInstalledData(): Boolean;
+var
+  DataDir: String;
+begin
+  DataDir := ExpandConstant('{localappdata}\ImageFinder');
+  Result := RegKeyExists(HKEY_CURRENT_USER, 'Software\Microsoft\Windows\CurrentVersion\Uninstall\{8C1E7B0E-5B7A-4B8E-9F2C-7E1B3D2A9F10}_is1')
+    or FileExists(DataDir + '\imagefinder_config.ini')
+    or DirExists(DataDir + '\index\global')
+    or DirExists(DataDir + '\index\objects');
 end;
 
 function LegacyLooksValid(Dir: String): Boolean;
@@ -188,9 +209,9 @@ end;
 function ShouldSkipPage(PageID: Integer): Boolean;
 begin
   Result := False;
-  if (PageID = LegacyAskPage.ID) and (ExpandConstant('{param:LEGACYDIR|}') <> '') then
+  if (PageID = LegacyAskPage.ID) and ((ExpandConstant('{param:LEGACYDIR|}') <> '') or HasExistingInstalledData()) then
     Result := True;
-  if (PageID = LegacyDirPage.ID) and ((ExpandConstant('{param:LEGACYDIR|}') <> '') or not LegacyAskPage.Values[1]) then
+  if (PageID = LegacyDirPage.ID) and ((ExpandConstant('{param:LEGACYDIR|}') <> '') or HasExistingInstalledData() or not LegacyAskPage.Values[1]) then
     Result := True;
 end;
 
@@ -230,8 +251,8 @@ procedure CurStepChanged(CurStep: TSetupStep);
 begin
   if CurStep = ssPostInstall then
   begin
-    { Bỏ chọn "Khởi động cùng Windows" khi cài lại/nâng cấp -> gỡ mục cũ. }
-    if not WizardIsTaskSelected('autostart') then
+    { Bỏ chọn "Khởi động cùng Windows" khi cài lại/nâng cấp thủ công -> gỡ mục cũ. }
+    if (not WantsRelaunch()) and (not WizardIsTaskSelected('autostart')) then
       RegDeleteValue(HKEY_CURRENT_USER, 'Software\Microsoft\Windows\CurrentVersion\Run', '{#AppRunName}');
     WriteLegacyMarker();
   end;
