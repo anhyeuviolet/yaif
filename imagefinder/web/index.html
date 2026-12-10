@@ -253,7 +253,7 @@
                 <button class="btn-secondary btn-sm" id="btn-add-folder">➕ Thêm thư mục…</button>
                 <button class="btn-secondary btn-sm" id="btn-add-smb">🌐 Ổ mạng SMB…</button>
                 <button class="btn-secondary btn-sm" id="btn-add-cloud-local">☁ Cloud đồng bộ</button>
-                <button class="btn-accent btn-sm" id="btn-open-gdrive">🔗 Google Drive API</button>
+                <button class="btn-accent btn-sm" id="btn-open-cloud-api">🔗 Google Drive / OneDrive (API)</button>
                 <button class="btn-ghost btn-sm" id="btn-open-legacy">📦 Nhập bản cũ…</button>
               </div>
             </div>
@@ -442,16 +442,16 @@
                 <input type="number" id="set-net-workers" class="input" min="1" max="32" />
               </div>
               <div class="field-group">
-                <label for="set-gd-thumb">Cỡ ảnh Google Drive (px)</label>
-                <select id="set-gd-thumb" class="input">
+                <label for="set-cloud-size">Cỡ ảnh Cloud API khi index (px)</label>
+                <select id="set-cloud-size" class="input">
                   <option value="512">512px (Tiết kiệm)</option>
                   <option value="1024">1024px (Khuyên dùng)</option>
                   <option value="1600">1600px (Nét cao)</option>
                 </select>
               </div>
               <div class="field-group">
-                <label for="set-gd-workers">Luồng tải Google Drive</label>
-                <input type="number" id="set-gd-workers" class="input" min="1" max="16" />
+                <label for="set-thumb-cache-mb">Giới hạn cache thumbnail (MB)</label>
+                <input type="number" id="set-thumb-cache-mb" class="input" min="16" max="10240" />
               </div>
             </div>
             <div class="field-group" style="margin-top:12px">
@@ -561,19 +561,25 @@
     </div>
   </div>
 
-  <!-- MODAL: GOOGLE DRIVE API -->
-  <div class="modal-backdrop hidden" id="modal-gdrive">
+  <!-- MODAL: CLOUD API (GOOGLE DRIVE + ONEDRIVE) -->
+  <div class="modal-backdrop hidden" id="modal-cloud-api">
     <div class="modal modal-lg">
       <div class="modal-head">
-        <h3>Google Drive API (trực tiếp, không cần cài Drive for desktop)</h3>
+        <h3>Kết nối trực tiếp Google Drive & OneDrive (API)</h3>
         <button class="btn-ghost btn-xs modal-close">✕</button>
       </div>
       <div class="modal-body">
+        <div class="cloud-tabs">
+          <button type="button" class="cloud-tab active" data-scheme="gdrive">Google Drive</button>
+          <button type="button" class="cloud-tab" data-scheme="onedrive">OneDrive (Microsoft 365)</button>
+        </div>
+
+        <!-- Google Drive Client Config -->
         <details class="gd-config-box" id="gd-client-details">
           <summary>Cấu hình Google OAuth Client (<span id="gd-client-badge">Chưa cấu hình</span>)</summary>
           <div class="gd-config-body">
             <p class="muted small">
-              Tạo OAuth Client loại <b>Desktop app</b> trên Google Cloud Console (bật Google Drive API), tải file <code>client_secret_*.json</code> hoặc dán Client ID / Secret vào đây. Token được mã hoá DPAPI trên máy bạn.
+              Tạo OAuth Client loại <b>Desktop app</b> trên Google Cloud Console (bật Google Drive API), tải file <code>client_secret_*.json</code> hoặc dán Client ID / Secret. Token được mã hoá DPAPI trên máy bạn.
             </p>
             <div class="form-grid">
               <div class="field-group">
@@ -593,23 +599,46 @@
           </div>
         </details>
 
+        <!-- OneDrive Client Config -->
+        <details class="gd-config-box hidden" id="od-client-details">
+          <summary>Cấu hình Microsoft Entra App (<span id="od-client-badge">Chưa cấu hình</span>)</summary>
+          <div class="gd-config-body">
+            <p class="muted small">
+              Đăng ký App trên Microsoft Entra (Public client, redirect <code>http://localhost</code>, quyền <code>Files.Read</code> + <code>offline_access</code>). Để Tenant <code>common</code> để dùng cả tài khoản cá nhân lẫn công ty.
+            </p>
+            <div class="form-grid">
+              <div class="field-group">
+                <label for="od-cid">Application (client) ID</label>
+                <input type="text" id="od-cid" class="input input-sm" placeholder="xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx" />
+              </div>
+              <div class="field-group">
+                <label for="od-tenant">Tenant</label>
+                <input type="text" id="od-tenant" class="input input-sm" value="common" placeholder="common" />
+              </div>
+            </div>
+            <div class="btn-row">
+              <button class="btn-primary btn-sm" id="btn-od-save-client">Lưu Microsoft Client</button>
+            </div>
+          </div>
+        </details>
+
         <div class="gd-accounts-bar">
           <div>
             <strong>Tài khoản đã kết nối</strong>
-            <div class="gd-acct-list" id="gd-acct-list"></div>
+            <div class="gd-acct-list" id="cloud-acct-list"></div>
           </div>
-          <button class="btn-accent btn-sm" id="btn-gd-login">🔑 Đăng nhập Google mới</button>
+          <button class="btn-accent btn-sm" id="btn-cloud-login">🔑 Đăng nhập tài khoản mới</button>
         </div>
 
-        <div class="gd-browser hidden" id="gd-browser">
-          <div class="gd-breadcrumb" id="gd-breadcrumb"></div>
-          <div class="gd-folder-list" id="gd-folder-list"></div>
+        <div class="gd-browser hidden" id="cloud-browser">
+          <div class="gd-breadcrumb" id="cloud-breadcrumb"></div>
+          <div class="gd-folder-list" id="cloud-folder-list"></div>
         </div>
-        <div class="modal-msg" id="gd-msg"></div>
+        <div class="modal-msg" id="cloud-msg"></div>
       </div>
       <div class="modal-foot">
         <button class="btn-ghost modal-close">Đóng</button>
-        <button class="btn-primary hidden" id="btn-gd-add-folder">➕ Thêm thư mục đang mở vào thư viện</button>
+        <button class="btn-primary hidden" id="btn-cloud-add-folder">➕ Thêm thư mục đang mở vào thư viện</button>
       </div>
     </div>
   </div>

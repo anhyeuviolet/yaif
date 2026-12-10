@@ -1,4 +1,4 @@
-"""Chuẩn hoá ổ đĩa / share mạng — nguồn duy nhất cho toàn bộ ứng dụng.
+"""Chuẩn hoá ổ đĩa / share mạng / tài khoản đám mây — nguồn duy nhất cho toàn bộ ứng dụng.
 
 Trước đây hàm ``canonical_drive`` bị copy ở 4-5 file (app, indexer, tool...),
 lệch nhau là index bị chia shard sai. Giữ nguyên logic cũ để tương thích với
@@ -11,33 +11,28 @@ import re
 from pathlib import Path
 from typing import Iterable, List, Optional, Set, Tuple
 
+from .cloud import cloud_drive, is_cloud
+
 _SEP = re.compile(r"[\\/]+")
 _IP = re.compile(r"(?:\d{1,3}\.){3}\d{1,3}")
-
-
-def is_gdrive_path(path_str) -> bool:
-    return str(path_str or "").strip().lower().startswith("gdrive://")
 
 
 def canonical_drive(path_str) -> str:
     """Trả về gốc ổ đĩa/share của một đường dẫn.
 
-      - 'C:\\folder'                 -> 'C:'
-      - '\\\\server\\share\\dir\\f'  -> '\\\\server\\share'
-      - '\\\\server\\dir'            -> '\\\\server'  (khi chỉ có 1 cấp)
-      - '/mnt/name/x'                -> '/mnt/name'
-      - 'smb://server/share/..'      -> '\\\\server\\share'
+      - 'C:\\folder'                  -> 'C:'
+      - '\\\\server\\share\\dir\\f'   -> '\\\\server\\share'
+      - '\\\\server\\dir'             -> '\\\\server'  (khi chỉ có 1 cấp)
+      - '/mnt/name/x'                 -> '/mnt/name'
+      - 'smb://server/share/..'       -> '\\\\server\\share'
+      - 'gdrive://acct/root/id/x.jpg' -> 'gdrive://acct'  (tương tự onedrive://)
     """
     s = str(path_str or "").strip()
     if not s:
         return ""
+    if is_cloud(s):
+        return cloud_drive(s)
     lower = s.lower()
-
-    # Google Drive API URI: gdrive://<account>/<id> -> gdrive://<account>
-    if lower.startswith("gdrive://"):
-        rest = s[len("gdrive://"):].strip("/")
-        account = rest.split("/", 1)[0] if rest else ""
-        return f"gdrive://{account.lower()}" if account else "gdrive://"
 
     # Đường dẫn UNC viết bằng '/' ('//server/share') -> đổi sang '\\'.
     if s.startswith("//") and not lower.startswith("//?/"):
@@ -110,8 +105,8 @@ def condense_drives(drives: Iterable[str]) -> List[str]:
         srv, shr = unc_server_share(d)
         if srv and shr is None and srv.lower() in servers_with_share:
             hidden.add(d)
-    # Ổ cục bộ trước, ổ mạng sau, cloud URI cuối cùng.
-    return sorted(ds - hidden, key=lambda x: (is_gdrive_path(x), x.startswith("\\"), x.lower()))
+    # Ổ cục bộ trước, ổ mạng sau, tài khoản đám mây cuối cùng.
+    return sorted(ds - hidden, key=lambda x: (is_cloud(x), x.startswith("\\"), x.lower()))
 
 
 def drive_matches(candidate: str, selected: Set[str]) -> bool:
@@ -119,9 +114,9 @@ def drive_matches(candidate: str, selected: Set[str]) -> bool:
     cand = canonical_drive(candidate)
     if cand in selected:
         return True
-    if is_gdrive_path(cand):
+    if is_cloud(cand):
         cand_l = cand.lower()
-        return any(is_gdrive_path(s) and canonical_drive(s).lower() == cand_l for s in selected)
+        return any(is_cloud(s) and canonical_drive(s).lower() == cand_l for s in selected)
     c_srv, c_shr = unc_server_share(cand)
     if not c_srv:
         return False

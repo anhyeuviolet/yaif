@@ -1,4 +1,4 @@
-"""Backend FastAPI thống nhất cho Image Finder Desktop App & Standalone Web UI."""
+"""Backend FastAPI thống nhất cho Yet Another Image Finder Desktop App & Standalone Web UI."""
 
 from __future__ import annotations
 
@@ -8,7 +8,7 @@ import json
 import os
 import re
 import subprocess
-import sys
+import tempfile
 import threading
 import time
 import urllib.parse
@@ -16,19 +16,20 @@ import webbrowser
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from typing import Any, Callable, Deque, Dict, List, Optional, Tuple
+from typing import Callable, Deque, Dict, List, Optional, Tuple
 
 from fastapi import FastAPI, File, Form, HTTPException, Query, UploadFile
-from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response, StreamingResponse
+from fastapi.responses import FileResponse, HTMLResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from PIL import Image
 
 from . import APP_DISPLAY_NAME, __version__, autostart, netdrive, paths
+from .cloud import CloudError, CloudURI, is_cloud, registry, root_uri
 from .config import Config
-from .drives import canonical_drive, is_gdrive_path
 from .imaging import long_path
+from .launcher import nested_cloud_root, root_display, same_root
 from .models import MODEL_PRESETS
-from .search_app import GLOBAL_MODE, OBJECT_MODE, Hit, SearchEngine, open_file, open_in_explorer
+from .search_app import GLOBAL_MODE, Hit, SearchEngine, open_cloud, open_file, open_in_explorer
 from .thumbs import ThumbCache
 from .winutil import spawn, terminate_tree
 
@@ -63,9 +64,10 @@ def _index_mentions_drive(index_root: Path, letter: str) -> bool:
 def _norm_box_for_hit(h: Hit) -> Optional[List[float]]:
     if not h.box or len(h.box) != 4:
         return None
-    w, h_px = (h.wh[0], h.wh[1]) if (h.wh and len(h.wh) == 2 and h.wh[0] > 0 and h.wh[1] > 0) else (0, 0)
+    dims = h.ref or h.wh
+    w, h_px = (dims[0], dims[1]) if (dims and len(dims) == 2 and dims[0] > 0 and dims[1] > 0) else (0, 0)
     if not w or not h_px:
-        if h.is_gdrive:
+        if h.cloud:
             return None
         try:
             with Image.open(long_path(h.path)) as im:
@@ -183,8 +185,7 @@ class JobState:
                 "--clip-model", cfg.clip_model,
                 "--clip-pretrained", cfg.clip_pretrained,
                 "--net-workers", str(cfg.network_workers),
-                "--gdrive-thumb-size", str(cfg.gdrive_thumb_size),
-                "--gdrive-workers", str(cfg.gdrive_workers),
+                "--cloud-size", str(cfg.cloud_index_size),
             ]
             if not prune:
                 args.append("--no-prune")
@@ -339,6 +340,26 @@ class JobState:
             terminate_tree(dp, timeout=3)
 
 
+def _cloud_status_payload(cfg: Config) -> dict:
+    from .cloud import clients
+    from .cloud.gdrive import GoogleDriveProvider
+    from .cloud.onedrive import OneDriveProvider
+
+    return {
+        "gdrive": {
+            "configured": bool(clients.google_client(cfg)),
+            "client_id": cfg.get_cloud("google_client_id"),
+            "accounts": GoogleDriveProvider.accounts(),
+        },
+        "onedrive": {
+            "configured": bool(clients.microsoft_client(cfg)),
+            "client_id": cfg.get_cloud("microsoft_client_id"),
+            "tenant": cfg.get_cloud("microsoft_tenant") or "common",
+            "accounts": OneDriveProvider.accounts(),
+        },
+    }
+
+
 class AppState:
     def __init__(self, cfg: Optional[Config] = None, index_dir: Optional[Path] = None,
                  engine: Optional[SearchEngine] = None, window_controller=None,
@@ -349,10 +370,8 @@ class AppState:
         self.bus = EventBus()
         idx = Path(index_dir) if index_dir else Path(self.cfg.index_directory)
         self.engine = engine or SearchEngine(idx, self.cfg.device, log=self.bus.log)
-        self.thumbs = ThumbCache()
+        self.thumbs = ThumbCache(max_bytes=self.cfg.thumb_cache_mb * 1024 * 1024)
         self.jobs = JobState(self.bus, self.reload_engine, on_notify=on_notify)
-        self._gd_clients: Dict[str, object] = {}
-        self._gd_lock = threading.Lock()
 
     def reload_engine(self) -> None:
         try:
@@ -360,36 +379,22 @@ class AppState:
         except Exception as e:
             self.bus.log(f"Chưa nạp được index: {e}")
 
-    def get_gdrive_client(self, account: str):
-        from .gdrive import GDriveClient
-
-        key = account.strip().lower()
-        with self._gd_lock:
-            cli = self._gd_clients.get(key)
-            if cli is None:
-                cli = GDriveClient(key, self.cfg.gdrive_client_id, self.cfg.gdrive_client_secret)
-                self._gd_clients[key] = cli
-            return cli
-
-    def drop_gdrive_client(self, account: str) -> None:
-        key = account.strip().lower()
-        with self._gd_lock:
-            cli = self._gd_clients.pop(key, None)
-        if cli is not None:
-            try:
-                cli.close()
-            except Exception:
-                pass
-
     def build_state_payload(self) -> dict:
-        from .gdrive import list_saved_accounts
-
         c = self.cfg
         eng = self.engine.status()
         auto = autostart.status()
-        saved_gd = {a["email"].lower(): a for a in list_saved_accounts()}
-        for email in c.gdrive_accounts:
-            saved_gd.setdefault(email.lower(), {"email": email, "name": email, "has_refresh": False})
+        root_items = []
+        for r in c.image_roots:
+            kind = "local"
+            if is_cloud(r):
+                try:
+                    kind = CloudURI.parse(r).scheme
+                except ValueError:
+                    kind = "cloud"
+            elif r.startswith("\\\\"):
+                kind = "smb"
+            root_items.append({"raw": r, "display": root_display(r), "kind": kind})
+
         return {
             "version": __version__,
             "app_name": APP_DISPLAY_NAME,
@@ -400,9 +405,11 @@ class AppState:
             "model_presets": MODEL_PRESETS,
             "jobs": self.jobs.snapshot(),
             "cache": self.thumbs.stats(),
+            "cloud": _cloud_status_payload(c),
             "logs": self.bus.recent_logs()[-200:],
             "config": {
                 "image_roots": c.image_roots,
+                "root_items": root_items,
                 "recent_scan_paths": c.recent_scan_paths,
                 "index_directory": c.index_directory,
                 "scan_mode": c.scan_mode,
@@ -413,6 +420,8 @@ class AppState:
                 "clip_pretrained": c.clip_pretrained,
                 "download_cloud_files": c.download_cloud_files,
                 "network_workers": c.network_workers,
+                "cloud_index_size": c.cloud_index_size,
+                "thumb_cache_mb": c.thumb_cache_mb,
                 "det_conf": c.det_conf,
                 "det_iou": c.det_iou,
                 "det_imgsz": c.det_imgsz,
@@ -423,12 +432,6 @@ class AppState:
                 "theme": c.theme,
                 "network_shares": c.network_shares,
                 "reconnect_on_start": c.reconnect_on_start,
-                "gdrive_client_configured": bool(c.gdrive_client_id),
-                "gdrive_client_id": c.gdrive_client_id,
-                "gdrive_accounts": list(saved_gd.values()),
-                "gdrive_folder_labels": c.gdrive_folder_labels,
-                "gdrive_thumb_size": c.gdrive_thumb_size,
-                "gdrive_workers": c.gdrive_workers,
                 "startup": {
                     "start_minimized": c.get_startup("start_minimized"),
                     "start_search_server": c.get_startup("start_search_server"),
@@ -496,7 +499,8 @@ def create_app(cfg: Optional[Config] = None, index_dir: Optional[Path] = None,
     def index_page():
         idx_file = web_root / "index.html"
         if not idx_file.exists():
-            return HTMLResponse("<h1>Image Finder</h1><p>Thiếu file giao diện web/index.html.</p>", status_code=500)
+            return HTMLResponse(f"<h1>{APP_DISPLAY_NAME}</h1><p>Thiếu file giao diện web/index.html.</p>",
+                                status_code=500)
         return FileResponse(idx_file, headers={"Cache-Control": "no-store"})
 
     @app.get("/api/state")
@@ -528,11 +532,9 @@ def create_app(cfg: Optional[Config] = None, index_dir: Optional[Path] = None,
         if raw_bytes:
             return Image.open(io.BytesIO(raw_bytes))
         if image_path:
-            if is_gdrive_path(image_path):
-                from .gdrive import parse_uri
-                acct, fid = parse_uri(image_path)
-                cli = state.get_gdrive_client(acct)
-                data = cli.download_image_bytes(fid, thumb_size=1024)
+            if is_cloud(image_path):
+                u = CloudURI.parse(image_path)
+                data = registry.provider_for(image_path).fetch_image(u.item_ref, 1024)
                 return Image.open(io.BytesIO(data))
             if os.path.exists(long_path(image_path)):
                 return Image.open(long_path(image_path))
@@ -552,8 +554,7 @@ def create_app(cfg: Optional[Config] = None, index_dir: Optional[Path] = None,
             with im:
                 return state.engine.detect_query(im)
 
-        loop = asyncio.get_running_loop()
-        return await loop.run_in_executor(None, work)
+        return await asyncio.get_running_loop().run_in_executor(None, work)
 
     @app.post("/api/search")
     async def api_search(
@@ -623,10 +624,12 @@ def create_app(cfg: Optional[Config] = None, index_dir: Optional[Path] = None,
                     "box_norm": nb,
                     "label": h.label,
                     "conf": h.conf,
-                    "mtime": h.mtime,
+                    "mtime": h.mtime or 0,
                     "size": h.size,
-                    "web_url": h.web_url,
-                    "is_gdrive": h.is_gdrive,
+                    "web_url": h.url,
+                    "parent_url": h.purl,
+                    "is_cloud": h.cloud,
+                    "provider": h.provider,
                 })
             return {
                 "hits": items,
@@ -635,8 +638,7 @@ def create_app(cfg: Optional[Config] = None, index_dir: Optional[Path] = None,
                 "engine": state.engine.status(),
             }
 
-        loop = asyncio.get_running_loop()
-        return await loop.run_in_executor(None, work)
+        return await asyncio.get_running_loop().run_in_executor(None, work)
 
     @app.get("/api/thumb")
     async def get_thumb(path: str = Query(...), mtime: int = Query(0), size: int = Query(0),
@@ -644,14 +646,8 @@ def create_app(cfg: Optional[Config] = None, index_dir: Optional[Path] = None,
         loop = asyncio.get_running_loop()
 
         def work() -> bytes:
-            if is_gdrive_path(path):
-                from .gdrive import parse_uri
-                acct, fid = parse_uri(path)
-                return state.thumbs.get_or_create_gdrive(
-                    path, mtime,
-                    lambda: state.get_gdrive_client(acct).download_image_bytes(fid, thumb_size=max_side),
-                    max_side=max_side,
-                )
+            if is_cloud(path):
+                return state.thumbs.get_or_create_cloud(path, mtime, max_side=max_side)
             if not os.path.exists(long_path(path)):
                 raise FileNotFoundError(path)
             return state.thumbs.get_or_create_local(path, mtime, size, max_side=max_side)
@@ -667,16 +663,17 @@ def create_app(cfg: Optional[Config] = None, index_dir: Optional[Path] = None,
 
     @app.get("/api/image")
     async def get_full_image(path: str = Query(...)):
-        if is_gdrive_path(path):
-            from .gdrive import parse_uri
-            acct, fid = parse_uri(path)
+        if is_cloud(path):
             loop = asyncio.get_running_loop()
+
+            def work():
+                u = CloudURI.parse(path)
+                return registry.provider_for(path).fetch_image(u.item_ref, 2048)
+
             try:
-                data = await loop.run_in_executor(
-                    None, lambda: state.get_gdrive_client(acct).download_image_bytes(fid, thumb_size=2048)
-                )
+                data = await loop.run_in_executor(None, work)
             except Exception as e:
-                raise HTTPException(502, f"Không tải được ảnh Google Drive: {e}")
+                raise HTTPException(502, f"Không tải được ảnh đám mây: {e}")
             return Response(content=data, media_type="image/jpeg")
         lp = long_path(path)
         if not os.path.exists(lp):
@@ -686,11 +683,23 @@ def create_app(cfg: Optional[Config] = None, index_dir: Optional[Path] = None,
     # ------------------------------------------------------------------ Actions & Dialogs
     @app.post("/api/action/open-file")
     def act_open_file(body: dict):
-        return {"message": open_file(body.get("path", ""))}
+        return {"message": open_file(body.get("path", ""), state.engine.cloud_links)}
 
     @app.post("/api/action/open-folder")
     def act_open_folder(body: dict):
-        return {"message": open_in_explorer(body.get("path", ""))}
+        return {"message": open_in_explorer(body.get("path", ""), state.engine.cloud_links)}
+
+    @app.post("/api/action/open-cloud")
+    def act_open_cloud(body: dict):
+        p = (body.get("path") or "").strip()
+        folder = bool(body.get("folder", False))
+        if p and is_cloud(p):
+            return {"message": open_cloud(p, folder, state.engine.cloud_links)}
+        url = (body.get("url") or "").strip()
+        if url.startswith(("https://", "http://")):
+            webbrowser.open(url)
+            return {"message": "🌐 Đã mở trên trình duyệt"}
+        raise HTTPException(400, "Thiếu đường dẫn hoặc URL đám mây.")
 
     @app.post("/api/action/open-url")
     def act_open_url(body: dict):
@@ -743,7 +752,7 @@ def create_app(cfg: Optional[Config] = None, index_dir: Optional[Path] = None,
         )
         return {"path": picked or ""}
 
-    # ------------------------------------------------------------------ Roots, SMB, Cloud
+    # ------------------------------------------------------------------ Roots, SMB, Local Cloud
     @app.post("/api/roots/add")
     def add_root(body: dict):
         raw = (body.get("path") or "").strip()
@@ -751,10 +760,23 @@ def create_app(cfg: Optional[Config] = None, index_dir: Optional[Path] = None,
             raise HTTPException(400, "Đường dẫn rỗng.")
         label = (body.get("label") or "").strip()
         remap_suggested = None
-        if is_gdrive_path(raw):
-            d = raw
-            if label:
-                state.cfg.set_gdrive_folder_label(d, label)
+        nested_warning = None
+
+        if is_cloud(raw):
+            u = CloudURI.parse(raw)
+            d = root_uri(u.scheme, u.account, u.root_ref, label) if label else raw
+            roots = state.cfg.image_roots
+            if any(same_root(r, d) for r in roots):
+                state.cfg.image_roots = [d if same_root(r, d) else r for r in roots]
+            else:
+                nest = nested_cloud_root(d, roots)
+                if nest:
+                    other, inside = nest
+                    nested_warning = (
+                        f"Thư mục này nằm trong {root_display(other)}" if inside
+                        else f"Thư mục này chứa {root_display(other)} đã có sẵn"
+                    )
+                state.cfg.image_roots = roots + [d]
         else:
             d = os.path.normpath(raw)
             unc = netdrive.to_unc(d)
@@ -765,18 +787,23 @@ def create_app(cfg: Optional[Config] = None, index_dir: Optional[Path] = None,
                 if new_prefix and _index_mentions_drive(Path(state.cfg.index_directory), letter):
                     remap_suggested = {"from": letter + "\\", "to": new_prefix}
                 d = unc
-        roots = state.cfg.image_roots
-        if d not in roots:
-            state.cfg.image_roots = roots + [d]
+            roots = state.cfg.image_roots
+            if d not in roots:
+                state.cfg.image_roots = roots + [d]
         state.cfg.add_recent_scan_path(d)
         state.cfg.save()
         state.bus.publish("state_changed", {})
-        return {"path": d, "image_roots": state.cfg.image_roots, "remap_suggested": remap_suggested}
+        return {
+            "path": d,
+            "image_roots": state.cfg.image_roots,
+            "remap_suggested": remap_suggested,
+            "nested_warning": nested_warning,
+        }
 
     @app.post("/api/roots/remove")
     def remove_root(body: dict):
         target = body.get("path") or ""
-        state.cfg.image_roots = [r for r in state.cfg.image_roots if r != target]
+        state.cfg.image_roots = [r for r in state.cfg.image_roots if not same_root(r, target)]
         state.cfg.save()
         state.bus.publish("state_changed", {})
         return {"image_roots": state.cfg.image_roots}
@@ -785,14 +812,12 @@ def create_app(cfg: Optional[Config] = None, index_dir: Optional[Path] = None,
     async def list_local_clouds():
         from .clouddrives import detect_cloud_folders
 
-        loop = asyncio.get_running_loop()
-        found = await loop.run_in_executor(None, detect_cloud_folders)
+        found = await asyncio.get_running_loop().run_in_executor(None, detect_cloud_folders)
         return {"folders": [{"label": lbl, "path": p} for lbl, p in found]}
 
     @app.get("/api/network/mapped")
     async def list_mapped_network():
-        loop = asyncio.get_running_loop()
-        mapped = await loop.run_in_executor(None, netdrive.mapped_drives)
+        mapped = await asyncio.get_running_loop().run_in_executor(None, netdrive.mapped_drives)
         shares = []
         for s in state.cfg.network_shares:
             srv = netdrive.server_of(s)
@@ -854,93 +879,107 @@ def create_app(cfg: Optional[Config] = None, index_dir: Optional[Path] = None,
         state.bus.publish("state_changed", {})
         return {"ok": True}
 
-    # ------------------------------------------------------------------ Google Drive API
-    @app.get("/api/gdrive/status")
-    def gdrive_status():
-        from .gdrive import list_saved_accounts
+    # ------------------------------------------------------------------ Cloud API (Google Drive + OneDrive)
+    @app.get("/api/cloud/status")
+    def cloud_status():
+        return _cloud_status_payload(state.cfg)
 
-        return {
-            "client_configured": bool(state.cfg.gdrive_client_id),
-            "client_id": state.cfg.gdrive_client_id,
-            "accounts": list_saved_accounts(),
-        }
-
-    @app.post("/api/gdrive/client")
-    async def gdrive_save_client(
+    @app.post("/api/cloud/google/client")
+    async def cloud_save_google_client(
         client_id: str = Form(default=""),
         client_secret: str = Form(default=""),
         client_json: Optional[UploadFile] = File(default=None),
         raw_json: str = Form(default=""),
     ):
-        from .gdrive import GDriveError, parse_client_json
+        from .cloud import clients
 
-        if client_json is not None:
-            raw = await client_json.read()
+        if client_json is not None or raw_json.strip():
+            raw = await client_json.read() if client_json is not None else raw_json.encode("utf-8")
+            with tempfile.NamedTemporaryFile(suffix=".json", delete=False) as tf:
+                tf.write(raw)
+                tmp_path = Path(tf.name)
             try:
-                cid, csec = parse_client_json(raw)
-            except GDriveError as e:
+                cid, csec = clients.parse_google_client_json(tmp_path)
+            except ValueError as e:
                 raise HTTPException(400, str(e))
-        elif raw_json.strip():
-            try:
-                cid, csec = parse_client_json(raw_json)
-            except GDriveError as e:
-                raise HTTPException(400, str(e))
+            finally:
+                try:
+                    tmp_path.unlink()
+                except OSError:
+                    pass
         else:
             cid, csec = client_id.strip(), client_secret.strip()
         if not cid:
-            raise HTTPException(400, "Thiếu OAuth Client ID.")
-        state.cfg.gdrive_client_id = cid
-        state.cfg.gdrive_client_secret = csec
-        state.cfg.save()
+            raise HTTPException(400, "Thiếu Google OAuth Client ID.")
+        clients.save_google_client(cid, csec, state.cfg)
         state.bus.publish("state_changed", {})
-        return {"client_configured": True, "client_id": cid}
+        return _cloud_status_payload(state.cfg)["gdrive"]
 
-    @app.post("/api/gdrive/connect")
-    async def gdrive_connect():
-        from .gdrive import GDriveAuthError, start_oauth
+    @app.post("/api/cloud/microsoft/client")
+    def cloud_save_ms_client(body: dict):
+        from .cloud import clients
 
-        cid = state.cfg.gdrive_client_id
-        csec = state.cfg.gdrive_client_secret
+        cid = (body.get("client_id") or "").strip()
+        tenant = (body.get("tenant") or "").strip() or "common"
         if not cid:
-            raise HTTPException(400, "Chưa cấu hình Google OAuth Client ID.")
+            raise HTTPException(400, "Thiếu Application (client) ID của Microsoft Entra.")
+        clients.save_microsoft_client(cid, tenant, state.cfg)
+        state.bus.publish("state_changed", {})
+        return _cloud_status_payload(state.cfg)["onedrive"]
+
+    @app.post("/api/cloud/{scheme}/login")
+    async def cloud_login(scheme: str):
+        if scheme not in ("gdrive", "onedrive"):
+            raise HTTPException(400, f"Dịch vụ không hỗ trợ: {scheme}")
 
         def work():
-            return start_oauth(cid, csec)
+            if scheme == "gdrive":
+                from .cloud.gdrive import GoogleDriveProvider
+                return GoogleDriveProvider.login()
+            from .cloud.onedrive import OneDriveProvider
+            return OneDriveProvider.login()
 
         try:
             acct = await asyncio.get_running_loop().run_in_executor(None, work)
-        except GDriveAuthError as e:
+        except CloudError as e:
             raise HTTPException(400, str(e))
-        state.cfg.add_gdrive_account(acct["email"])
-        state.cfg.save()
-        state.bus.log(f"✔ Đã kết nối Google Drive: {acct['email']}")
+        except Exception as e:
+            raise HTTPException(400, f"Đăng nhập thất bại: {e}")
+        registry.clear()
+        state.bus.log(f"✔ Đã kết nối {scheme}://{acct}")
         state.bus.publish("state_changed", {})
-        return acct
+        return {"scheme": scheme, "account": acct}
 
-    @app.delete("/api/gdrive/accounts/{account_id:path}")
-    def gdrive_disconnect(account_id: str):
-        from .gdrive import delete_token
-
-        acct = urllib.parse.unquote(account_id).strip().lower()
-        state.drop_gdrive_client(acct)
-        delete_token(acct)
-        state.cfg.remove_gdrive_account(acct)
-        state.cfg.save()
-        state.bus.log(f"Đã ngắt kết nối Google Drive: {acct}")
+    @app.delete("/api/cloud/{scheme}/accounts/{account:path}")
+    def cloud_logout(scheme: str, account: str):
+        if scheme not in ("gdrive", "onedrive"):
+            raise HTTPException(400, f"Dịch vụ không hỗ trợ: {scheme}")
+        acct = urllib.parse.unquote(account).strip().lower()
+        if scheme == "gdrive":
+            from .cloud.gdrive import GoogleDriveProvider
+            GoogleDriveProvider.logout(acct)
+        else:
+            from .cloud.onedrive import OneDriveProvider
+            OneDriveProvider.logout(acct)
+        registry.clear()
+        state.bus.log(f"Đã đăng xuất {scheme}://{acct}")
         state.bus.publish("state_changed", {})
         return {"ok": True}
 
-    @app.get("/api/gdrive/folders")
-    async def gdrive_folders(account: str = Query(...), parent_id: str = Query("__root_menu__")):
-        from .gdrive import GDriveError
+    @app.get("/api/cloud/{scheme}/folders")
+    async def cloud_folders(scheme: str, account: str = Query(...), parent_ref: str = Query("")):
+        if scheme not in ("gdrive", "onedrive"):
+            raise HTTPException(400, f"Dịch vụ không hỗ trợ: {scheme}")
 
         def work():
-            cli = state.get_gdrive_client(account)
-            return cli.list_folders(parent_id)
+            prov = registry.get_provider(scheme, account)
+            items = prov.list_subfolders(parent_ref) if parent_ref else prov.root_folders()
+            return [{"ref": f.ref, "name": f.name, "path": f.path} for f in items]
 
         try:
-            return await asyncio.get_running_loop().run_in_executor(None, work)
-        except GDriveError as e:
+            items = await asyncio.get_running_loop().run_in_executor(None, work)
+            return {"folders": items}
+        except CloudError as e:
             raise HTTPException(400, str(e))
 
     # ------------------------------------------------------------------ Indexer / Doctor / Legacy
@@ -1019,6 +1058,8 @@ def create_app(cfg: Optional[Config] = None, index_dir: Optional[Path] = None,
     # ------------------------------------------------------------------ Settings / Cache / Autostart / Logs
     @app.post("/api/settings")
     def update_settings(body: dict):
+        from .cloud import cache as cloud_cache
+
         c = state.cfg
         old_idx = c.index_directory
         old_dev = c.device
@@ -1032,6 +1073,8 @@ def create_app(cfg: Optional[Config] = None, index_dir: Optional[Path] = None,
             "clip_pretrained": ("clip_pretrained", str),
             "download_cloud_files": ("download_cloud_files", bool),
             "network_workers": ("network_workers", int),
+            "cloud_index_size": ("cloud_index_size", int),
+            "thumb_cache_mb": ("thumb_cache_mb", int),
             "det_conf": ("det_conf", float),
             "det_iou": ("det_iou", float),
             "det_imgsz": ("det_imgsz", int),
@@ -1041,8 +1084,6 @@ def create_app(cfg: Optional[Config] = None, index_dir: Optional[Path] = None,
             "open_browser_on_start": ("open_browser_on_start", bool),
             "theme": ("theme", str),
             "reconnect_on_start": ("reconnect_on_start", bool),
-            "gdrive_thumb_size": ("gdrive_thumb_size", int),
-            "gdrive_workers": ("gdrive_workers", int),
         }
         for key, (prop, cast) in mapping.items():
             if key in body and body[key] is not None:
@@ -1057,6 +1098,8 @@ def create_app(cfg: Optional[Config] = None, index_dir: Optional[Path] = None,
                     c.set_startup(sk, bool(startup[sk]))
         if not c.save():
             raise HTTPException(500, f"Không ghi được cấu hình vào {c.path}")
+        state.thumbs.max_bytes = c.thumb_cache_mb * 1024 * 1024
+        cloud_cache.set_limit_mb(c.thumb_cache_mb)
         if c.index_directory != old_idx or c.device != old_dev:
             state.engine.set_index_root(Path(c.index_directory), c.device)
         state.bus.publish("state_changed", {})
@@ -1065,17 +1108,21 @@ def create_app(cfg: Optional[Config] = None, index_dir: Optional[Path] = None,
     @app.post("/api/settings/reset")
     def reset_settings():
         c = state.cfg
-        keep = (c.image_roots, c.index_directory, c.network_shares, c.gdrive_accounts,
-                c.gdrive_client_id, c.gdrive_client_secret, c.gdrive_folder_labels)
+        keep = (
+            c.image_roots,
+            c.index_directory,
+            c.network_shares,
+            {k: c.get_cloud(k) for k in (
+                "google_client_id", "google_client_secret", "microsoft_client_id",
+                "microsoft_tenant", "microsoft_scopes",
+            )},
+        )
         c.reset_to_defaults()
         c.image_roots, c.index_directory = keep[0], keep[1]
         for s in keep[2]:
             c.add_network_share(s)
-        for a in keep[3]:
-            c.add_gdrive_account(a)
-        c.gdrive_client_id, c.gdrive_client_secret = keep[4], keep[5]
-        for uri, lbl in keep[6].items():
-            c.set_gdrive_folder_label(uri, lbl)
+        for k, v in keep[3].items():
+            c.set_cloud(k, v)
         c.save()
         state.engine.set_index_root(Path(c.index_directory), c.device)
         state.bus.publish("state_changed", {})
@@ -1117,7 +1164,7 @@ def start_uvicorn_background(app: FastAPI, port: int) -> Tuple[object, threading
 
     config = uvicorn.Config(app, host="127.0.0.1", port=port, log_level="warning", access_log=False)
     server = uvicorn.Server(config)
-    server.install_signal_handlers = lambda: None  # chạy trong background thread / app GUI
+    server.install_signal_handlers = lambda: None
     t = threading.Thread(target=server.run, daemon=True)
     t.start()
     deadline = time.time() + 15.0
@@ -1150,11 +1197,7 @@ def run_standalone(index_root: Path, device: str = "auto", topk: int = 24,
 
     config = uvicorn.Config(app, host="127.0.0.1", port=port, log_level="warning", access_log=False)
     server = uvicorn.Server(config)
-
-    def _run():
-        server.run()
-
-    t = threading.Thread(target=_run, daemon=True)
+    t = threading.Thread(target=server.run, daemon=True)
     t.start()
     deadline = time.time() + 15.0
     while not server.started and t.is_alive() and time.time() < deadline:

@@ -1,25 +1,26 @@
-/* Image Finder Studio — Client Logic */
+/* Yet Another Image Finder Studio — Client Logic */
 (() => {
   const $ = (sel) => document.querySelector(sel);
   const $$ = (sel) => Array.from(document.querySelectorAll(sel));
 
   const state = {
     data: null,
-    selectedDrives: null, // null = follow all available
+    selectedDrives: null,
     queryBlob: null,
     queryImageUrl: null,
     queryImgObj: null,
-    queryPath: "", // used when searching similar from an existing hit
+    queryPath: "",
     detectedBoxes: [],
     selectedBoxIndex: null,
-    cropNorm: null, // [x1, y1, x2, y2] in 0..1
+    cropNorm: null,
     hits: [],
     selectedHitIndex: -1,
     lbIndex: -1,
     selectedModel: null,
-    gdAccount: null,
-    gdStack: [], // [{id, name}]
-    gdCurrent: null,
+    cloudScheme: "gdrive", // "gdrive" | "onedrive"
+    cloudAccount: null,
+    cloudStack: [],        // [{ref, name}]
+    cloudCurrent: null,
   };
 
   // ---------------- Toast & API helpers ----------------
@@ -83,7 +84,6 @@
     $("#sb-objects").textContent = (eng.objects_count || 0).toLocaleString();
     $("#sb-model").textContent = eng.model || cfg.clip_model || "ViT-B-32";
 
-    // Language badge
     const curM = (eng.model || cfg.clip_model || "").toLowerCase();
     const isVi = curM.includes("siglip") || curM.includes("xlm") || curM.includes("nllb");
     const badge = $("#lang-badge");
@@ -99,11 +99,11 @@
     }
 
     // Search drives (live-synced!)
-    const drives = eng.drives || [];
+    const driveItems = eng.drive_items || (eng.drives || []).map((v) => ({ value: v, label: v, cloud: false }));
+    const drives = driveItems.map((x) => x.value);
     if (state.selectedDrives === null) {
       state.selectedDrives = new Set(drives);
     } else {
-      // Auto-include any newly indexed drives
       const prevKnown = new Set(state._knownDrives || []);
       for (const drv of drives) {
         if (!prevKnown.has(drv)) state.selectedDrives.add(drv);
@@ -113,18 +113,18 @@
 
     const chipsWrap = $("#drive-chips");
     chipsWrap.innerHTML = "";
-    if (!drives.length) {
+    if (!driveItems.length) {
       chipsWrap.innerHTML = '<span class="muted small">Chưa có index</span>';
     } else {
-      for (const drv of drives) {
+      for (const item of driveItems) {
         const b = document.createElement("button");
         b.type = "button";
-        b.className = "drive-chip" + (state.selectedDrives.has(drv) ? " active" : "");
-        b.textContent = drv.startsWith("gdrive://") ? `☁ ${drv.slice(9)}` : drv;
-        b.title = drv;
+        b.className = "drive-chip" + (state.selectedDrives.has(item.value) ? " active" : "");
+        b.textContent = item.cloud ? `☁ ${item.label}` : item.label;
+        b.title = item.value;
         b.addEventListener("click", () => {
-          if (state.selectedDrives.has(drv)) state.selectedDrives.delete(drv);
-          else state.selectedDrives.add(drv);
+          if (state.selectedDrives.has(item.value)) state.selectedDrives.delete(item.value);
+          else state.selectedDrives.add(item.value);
           b.classList.toggle("active");
         });
         chipsWrap.appendChild(b);
@@ -144,7 +144,7 @@
     if (prevLbl) lblSel.value = prevLbl;
 
     // Library roots
-    renderRoots(cfg.image_roots || [], cfg.gdrive_folder_labels || {});
+    renderRoots(cfg.root_items || (cfg.image_roots || []).map((r) => ({ raw: r, display: r, kind: "local" })));
     $("#lib-index-dir").value = cfg.index_directory || "";
     $("#lib-scan-mode").value = cfg.scan_mode || "both";
 
@@ -165,8 +165,8 @@
     $("#set-imgsz").value = String(cfg.det_imgsz || 640);
     $("#set-port").value = cfg.port || 7860;
     $("#set-net-workers").value = cfg.network_workers || 4;
-    $("#set-gd-thumb").value = String(cfg.gdrive_thumb_size || 1024);
-    $("#set-gd-workers").value = cfg.gdrive_workers || 4;
+    $("#set-cloud-size").value = String(cfg.cloud_index_size || 1024);
+    $("#set-thumb-cache-mb").value = cfg.thumb_cache_mb || 512;
     $("#set-download-cloud").checked = Boolean(cfg.download_cloud_files);
 
     const st = cfg.startup || {};
@@ -184,42 +184,45 @@
       an.textContent = "";
     }
 
-    // Jobs
+    // Jobs & Logs
     updateJobUI(d.jobs && d.jobs.index);
-
-    // Logs
     if (Array.isArray(d.logs) && !$("#log-console").textContent) {
       $("#log-console").textContent = d.logs.join("\n") + (d.logs.length ? "\n" : "");
       $("#log-console").scrollTop = $("#log-console").scrollHeight;
     }
 
-    // Google Drive badge
-    $("#gd-client-badge").textContent = cfg.gdrive_client_configured ? "Đã cấu hình" : "Chưa cấu hình";
-    if (cfg.gdrive_client_id && !$("#gd-cid").value) $("#gd-cid").value = cfg.gdrive_client_id;
-    renderGdriveAccounts(cfg.gdrive_accounts || []);
+    // Cloud status (Google Drive + OneDrive)
+    const cl = d.cloud || {};
+    const gd = cl.gdrive || {};
+    const od = cl.onedrive || {};
+    $("#gd-client-badge").textContent = gd.configured ? "Đã cấu hình" : "Chưa cấu hình";
+    $("#od-client-badge").textContent = od.configured ? "Đã cấu hình" : "Chưa cấu hình";
+    if (gd.client_id && !$("#gd-cid").value) $("#gd-cid").value = gd.client_id;
+    if (od.client_id && !$("#od-cid").value) $("#od-cid").value = od.client_id;
+    if (od.tenant) $("#od-tenant").value = od.tenant;
+    renderCloudModalAccounts();
   }
 
-  function renderRoots(roots, gdLabels) {
+  function renderRoots(rootItems) {
     const ul = $("#root-list");
     ul.innerHTML = "";
-    if (!roots.length) {
-      ul.innerHTML = '<li class="root-empty">Chưa có thư mục ảnh nào. Hãy bấm “Thêm thư mục…” hoặc “Google Drive API”.</li>';
+    if (!rootItems.length) {
+      ul.innerHTML = '<li class="root-empty">Chưa có thư mục ảnh nào. Hãy bấm “Thêm thư mục…” hoặc “Google Drive / OneDrive (API)”.</li>';
       return;
     }
-    for (const r of roots) {
+    for (const item of rootItems) {
       const li = document.createElement("li");
       li.className = "root-item";
-      const isGd = r.startsWith("gdrive://");
-      const isSmb = r.startsWith("\\\\");
-      const badge = isGd ? "☁ Drive" : (isSmb ? "🌐 SMB" : "📁 Local");
-      const display = isGd && gdLabels[r] ? `${gdLabels[r]} (${r})` : r;
+      const badge = item.kind === "gdrive" ? "☁ Drive"
+        : (item.kind === "onedrive" ? "☁ OneDrive"
+          : (item.kind === "smb" ? "🌐 SMB" : "📁 Local"));
       li.innerHTML = `<div class="root-info"><span class="root-badge">${badge}</span><span class="root-path"></span></div>`;
-      li.querySelector(".root-path").textContent = display;
+      li.querySelector(".root-path").textContent = item.display || item.raw;
       const btn = document.createElement("button");
       btn.className = "btn-ghost btn-xs";
       btn.textContent = "Gỡ";
       btn.addEventListener("click", async () => {
-        await api("/api/roots/remove", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ path: r }) });
+        await api("/api/roots/remove", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ path: item.raw }) });
         await loadState();
       });
       li.appendChild(btn);
@@ -305,7 +308,6 @@
     ctx.clearRect(0, 0, w, h);
     ctx.drawImage(im, 0, 0, w, h);
 
-    // Draw YOLO boxes
     state.detectedBoxes.forEach((b, idx) => {
       const [x1, y1, x2, y2] = b.box;
       const isSel = !state.cropNorm && state.selectedBoxIndex === idx;
@@ -325,7 +327,6 @@
       ctx.restore();
     });
 
-    // Draw manual crop rect
     const rect = dragging && dragStart && dragEnd
       ? [Math.min(dragStart.x, dragEnd.x), Math.min(dragStart.y, dragEnd.y),
          Math.max(dragStart.x, dragEnd.x), Math.max(dragStart.y, dragEnd.y)]
@@ -400,7 +401,6 @@
       drawQueryCanvas();
       renderDetectedChips();
     } else if (state.detectedBoxes.length) {
-      // Click inside a detected YOLO box
       const pt = dragEnd;
       const hitIdx = state.detectedBoxes.findIndex((b) => {
         const [x1, y1, x2, y2] = b.box;
@@ -433,7 +433,6 @@
       $("#query-canvas-wrap").classList.remove("hidden");
       drawQueryCanvas();
       updateWeightVisibility();
-      // Detect objects automatically
       try {
         const fd = new FormData();
         if (blob) fd.append("image", blob, "query.jpg");
@@ -515,7 +514,6 @@
     }
   });
 
-  // Mode & Range controls
   function getActiveMode() {
     const b = $("#mode-seg .seg-btn.active");
     return b ? b.dataset.mode : "Toàn ảnh";
@@ -542,7 +540,6 @@
     $$(".drive-chip").forEach((c) => c.classList.add("active"));
   });
 
-  // Grid density & box toggle
   $$(".dens-btn").forEach((b) => {
     b.addEventListener("click", () => {
       $$(".dens-btn").forEach((x) => x.classList.remove("active"));
@@ -598,6 +595,10 @@
   $("#txt-negative").addEventListener("keydown", (e) => { if (e.key === "Enter") runSearch(); });
   $("#flt-folder").addEventListener("keydown", (e) => { if (e.key === "Enter") runSearch(); });
 
+  function cloudLabel(provider) {
+    return provider === "onedrive" ? "☁ OneDrive" : "☁ Drive";
+  }
+
   function renderHits() {
     const grid = $("#results-grid");
     grid.innerHTML = "";
@@ -610,12 +611,12 @@
       const card = document.createElement("div");
       card.className = "hit-card" + (idx === state.selectedHitIndex ? " selected" : "");
       const thumbUrl = `/api/thumb?path=${encodeURIComponent(h.path)}&mtime=${h.mtime}&size=${h.size}`;
-      const srcBadge = h.is_gdrive ? "☁ Drive" : (h.drive.startsWith("\\\\") ? "🌐 NAS" : h.drive);
+      const srcBadge = h.is_cloud ? cloudLabel(h.provider) : (h.drive.startsWith("\\\\") ? "🌐 NAS" : h.drive);
       card.innerHTML = `
         <div class="hit-thumb">
           <img loading="lazy" src="${thumbUrl}" alt="" />
           <span class="hit-score">${Math.round(h.score * 100)}%</span>
-          <span class="hit-src ${h.is_gdrive ? "gdrive" : ""}">${srcBadge}</span>
+          <span class="hit-src ${h.is_cloud ? "gdrive" : ""}">${srcBadge}</span>
         </div>
         <div class="hit-meta">
           <div class="hit-name"></div>
@@ -666,8 +667,10 @@
       boxEl.classList.add("hidden");
     }
 
-    $("#btn-insp-open").textContent = h.is_gdrive ? "☁ Mở trên Drive" : "🖼 Mở ảnh";
-    $("#btn-insp-folder").disabled = h.is_gdrive;
+    const pname = h.provider === "onedrive" ? "OneDrive" : "Google Drive";
+    $("#btn-insp-open").textContent = h.is_cloud ? `☁ Mở trên ${pname}` : "🖼 Mở ảnh";
+    $("#btn-insp-folder").textContent = h.is_cloud ? "🌐 Mở thư mục Web" : "📂 Mở thư mục";
+    $("#btn-insp-folder").disabled = false;
   }
 
   $("#btn-close-inspector").addEventListener("click", () => $("#inspector").classList.add("hidden"));
@@ -675,17 +678,21 @@
 
   async function actOpenHit(h) {
     if (!h) return;
-    if (h.is_gdrive) {
-      const fid = h.path.split("/").pop();
-      const url = h.web_url || `https://drive.google.com/file/d/${encodeURIComponent(fid)}/view`;
-      await api("/api/action/open-url", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ url }) });
+    if (h.is_cloud) {
+      const r = await api("/api/action/open-cloud", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ path: h.path, folder: false, url: h.web_url }) });
+      if (r.message) toast(r.message);
       return;
     }
     const r = await api("/api/action/open-file", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ path: h.path }) });
     toast(r.message);
   }
   async function actFolderHit(h) {
-    if (!h || h.is_gdrive) return;
+    if (!h) return;
+    if (h.is_cloud) {
+      const r = await api("/api/action/open-cloud", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ path: h.path, folder: true, url: h.parent_url || h.web_url }) });
+      if (r.message) toast(r.message);
+      return;
+    }
     const r = await api("/api/action/open-folder", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ path: h.path }) });
     toast(r.message);
   }
@@ -703,7 +710,7 @@
   $("#btn-insp-copy").addEventListener("click", async () => {
     const h = state.hits[state.selectedHitIndex];
     if (!h) return;
-    await navigator.clipboard.writeText(h.is_gdrive ? (h.web_url || h.path) : h.path);
+    await navigator.clipboard.writeText(h.is_cloud ? (h.web_url || h.path) : h.path);
     toast("Đã copy đường dẫn.");
   });
 
@@ -714,8 +721,9 @@
     const h = state.hits[idx];
     $("#lb-img").src = `/api/image?path=${encodeURIComponent(h.path)}`;
     $("#lb-caption").textContent = `${h.name} · ${(h.score * 100).toFixed(1)}% · ${h.path}`;
-    $("#lb-open").textContent = h.is_gdrive ? "☁ Mở trên Drive" : "🖼 Mở ảnh";
-    $("#lb-folder").disabled = h.is_gdrive;
+    const pname = h.provider === "onedrive" ? "OneDrive" : "Google Drive";
+    $("#lb-open").textContent = h.is_cloud ? `☁ Mở trên ${pname}` : "🖼 Mở ảnh";
+    $("#lb-folder").textContent = h.is_cloud ? "🌐 Thư mục Web" : "📂 Mở thư mục";
     $("#lightbox").classList.remove("hidden");
   }
   $("#lb-close").addEventListener("click", () => $("#lightbox").classList.add("hidden"));
@@ -804,7 +812,6 @@
   });
   $("#btn-close-local-cloud").addEventListener("click", () => $("#local-cloud-panel").classList.add("hidden"));
 
-  // Modals close
   $$(".modal-close").forEach((b) => b.addEventListener("click", () => b.closest(".modal-backdrop").classList.add("hidden")));
 
   // SMB Modal
@@ -866,95 +873,120 @@
     }
   });
 
-  // Google Drive Modal
-  function renderGdriveAccounts(accounts) {
-    const wrap = $("#gd-acct-list");
+  // ---------------- Unified Cloud API Modal (Google Drive + OneDrive) ----------------
+  function switchCloudTab(scheme) {
+    state.cloudScheme = scheme;
+    state.cloudAccount = null;
+    state.cloudStack = [];
+    state.cloudCurrent = null;
+    $$(".cloud-tab").forEach((b) => b.classList.toggle("active", b.dataset.scheme === scheme));
+    $("#gd-client-details").classList.toggle("hidden", scheme !== "gdrive");
+    $("#od-client-details").classList.toggle("hidden", scheme !== "onedrive");
+    const cl = (state.data && state.data.cloud) || {};
+    if (scheme === "gdrive") {
+      $("#gd-client-details").open = !(cl.gdrive && cl.gdrive.configured);
+    } else {
+      $("#od-client-details").open = !(cl.onedrive && cl.onedrive.configured);
+    }
+    $("#cloud-msg").textContent = "";
+    renderCloudModalAccounts();
+  }
+
+  $$(".cloud-tab").forEach((b) => b.addEventListener("click", () => switchCloudTab(b.dataset.scheme)));
+
+  function renderCloudModalAccounts() {
+    const cl = (state.data && state.data.cloud) || {};
+    const info = cl[state.cloudScheme] || {};
+    const accounts = info.accounts || [];
+    const wrap = $("#cloud-acct-list");
     wrap.innerHTML = "";
     if (!accounts.length) {
       wrap.innerHTML = '<span class="muted small">Chưa có tài khoản nào.</span>';
-      $("#gd-browser").classList.add("hidden");
-      $("#btn-gd-add-folder").classList.add("hidden");
+      $("#cloud-browser").classList.add("hidden");
+      $("#btn-cloud-add-folder").classList.add("hidden");
       return;
     }
-    for (const a of accounts) {
+    for (const acct of accounts) {
       const pill = document.createElement("div");
-      pill.className = "gd-acct-pill" + (state.gdAccount === a.email ? " active" : "");
-      pill.innerHTML = `<span>${a.email}</span>`;
+      pill.className = "gd-acct-pill" + (state.cloudAccount === acct ? " active" : "");
+      pill.innerHTML = `<span>${acct}</span>`;
       const x = document.createElement("button");
       x.className = "btn-ghost btn-xs";
       x.textContent = "✕";
-      x.title = "Ngắt kết nối";
+      x.title = "Đăng xuất";
       x.addEventListener("click", async (ev) => {
         ev.stopPropagation();
-        await api(`/api/gdrive/accounts/${encodeURIComponent(a.email)}`, { method: "DELETE" });
-        if (state.gdAccount === a.email) state.gdAccount = null;
+        await api(`/api/cloud/${state.cloudScheme}/accounts/${encodeURIComponent(acct)}`, { method: "DELETE" });
+        if (state.cloudAccount === acct) state.cloudAccount = null;
         await loadState();
       });
-      pill.addEventListener("click", () => browseGdrive(a.email, "__root_menu__", "Google Drive"));
+      pill.addEventListener("click", () => browseCloud(state.cloudScheme, acct, "", state.cloudScheme === "gdrive" ? "Google Drive" : "OneDrive"));
       pill.appendChild(x);
       wrap.appendChild(pill);
     }
-    if (!state.gdAccount && accounts.length) {
-      browseGdrive(accounts[0].email, "__root_menu__", "Google Drive");
+    if (!state.cloudAccount && accounts.length) {
+      browseCloud(state.cloudScheme, accounts[0], "", state.cloudScheme === "gdrive" ? "Google Drive" : "OneDrive");
     }
   }
 
-  async function browseGdrive(account, parentId, label) {
-    state.gdAccount = account;
-    if (parentId === "__root_menu__") {
-      state.gdStack = [{ id: "__root_menu__", name: "Google Drive" }];
+  async function browseCloud(scheme, account, parentRef, label) {
+    state.cloudAccount = account;
+    if (!parentRef) {
+      state.cloudStack = [{ ref: "", name: label }];
     } else {
-      const idx = state.gdStack.findIndex((x) => x.id === parentId);
-      if (idx >= 0) state.gdStack = state.gdStack.slice(0, idx + 1);
-      else state.gdStack.push({ id: parentId, name: label });
+      const idx = state.cloudStack.findIndex((x) => x.ref === parentRef);
+      if (idx >= 0) state.cloudStack = state.cloudStack.slice(0, idx + 1);
+      else state.cloudStack.push({ ref: parentRef, name: label });
     }
-    state.gdCurrent = state.gdStack[state.gdStack.length - 1];
-    renderGdriveAccounts((state.data && state.data.config && state.data.config.gdrive_accounts) || []);
-    $("#gd-browser").classList.remove("hidden");
-    $("#btn-gd-add-folder").classList.toggle("hidden", state.gdCurrent.id === "__root_menu__");
+    state.cloudCurrent = state.cloudStack[state.cloudStack.length - 1];
+    $$("#cloud-acct-list .gd-acct-pill").forEach((p) => {
+      p.classList.toggle("active", p.firstChild && p.firstChild.textContent === account);
+    });
 
-    const bc = $("#gd-breadcrumb");
+    $("#cloud-browser").classList.remove("hidden");
+    $("#btn-cloud-add-folder").classList.toggle("hidden", !state.cloudCurrent.ref);
+
+    const bc = $("#cloud-breadcrumb");
     bc.innerHTML = "";
-    state.gdStack.forEach((item, idx) => {
+    state.cloudStack.forEach((item, idx) => {
       if (idx > 0) bc.append(" / ");
       const b = document.createElement("button");
       b.className = "btn-link";
       b.textContent = item.name;
-      b.addEventListener("click", () => browseGdrive(account, item.id, item.name));
+      b.addEventListener("click", () => browseCloud(scheme, account, item.ref, item.name));
       bc.appendChild(b);
     });
 
-    const list = $("#gd-folder-list");
+    const list = $("#cloud-folder-list");
     list.innerHTML = '<span class="muted small">Đang tải thư mục…</span>';
-    $("#gd-msg").textContent = "";
+    $("#cloud-msg").textContent = "";
     try {
-      const res = await api(`/api/gdrive/folders?account=${encodeURIComponent(account)}&parent_id=${encodeURIComponent(parentId)}`);
+      const res = await api(`/api/cloud/${scheme}/folders?account=${encodeURIComponent(account)}&parent_ref=${encodeURIComponent(parentRef)}`);
       list.innerHTML = "";
-      const all = [...(res.folders || []), ...(res.shared_drives || [])];
-      if (!all.length) {
+      const folders = res.folders || [];
+      if (!folders.length) {
         list.innerHTML = '<span class="muted small">Không có thư mục con nào.</span>';
         return;
       }
-      for (const f of all) {
+      for (const f of folders) {
         const row = document.createElement("div");
         row.className = "gd-folder-row";
-        const ico = f.kind === "drive" ? "💾" : (f.kind === "shared" ? "👥" : "📁");
-        row.innerHTML = `<span>${ico} ${f.name}</span><span class="muted small">Mở ›</span>`;
-        row.addEventListener("click", () => browseGdrive(account, f.id, f.name));
+        row.innerHTML = `<span>📁 ${f.name}</span><span class="muted small">Mở ›</span>`;
+        row.addEventListener("click", () => browseCloud(scheme, account, f.ref, f.path || f.name));
         list.appendChild(row);
       }
     } catch (e) {
       list.innerHTML = "";
-      $("#gd-msg").textContent = e.message;
+      $("#cloud-msg").textContent = e.message;
     }
   }
 
-  $("#btn-open-gdrive").addEventListener("click", () => {
-    $("#gd-msg").textContent = "";
-    $("#modal-gdrive").classList.remove("hidden");
-    const configured = state.data && state.data.config && state.data.config.gdrive_client_configured;
-    $("#gd-client-details").open = !configured;
+  $("#btn-open-cloud-api").addEventListener("click", () => {
+    $("#cloud-msg").textContent = "";
+    $("#modal-cloud-api").classList.remove("hidden");
+    switchCloudTab(state.cloudScheme || "gdrive");
   });
+
   $("#btn-gd-upload-json").addEventListener("click", () => $("#gd-json-file").click());
   $("#gd-json-file").addEventListener("change", async (e) => {
     const f = e.target.files[0];
@@ -962,11 +994,11 @@
     const fd = new FormData();
     fd.append("client_json", f);
     try {
-      await api("/api/gdrive/client", { method: "POST", body: fd });
-      toast("Đã nhập OAuth client từ JSON.");
+      await api("/api/cloud/google/client", { method: "POST", body: fd });
+      toast("Đã nhập Google OAuth client từ JSON.");
       $("#gd-client-details").open = false;
       await loadState();
-    } catch (err) { $("#gd-msg").textContent = err.message; }
+    } catch (err) { $("#cloud-msg").textContent = err.message; }
     e.target.value = "";
   });
   $("#btn-gd-save-client").addEventListener("click", async () => {
@@ -974,39 +1006,54 @@
     fd.append("client_id", $("#gd-cid").value);
     fd.append("client_secret", $("#gd-csec").value);
     try {
-      await api("/api/gdrive/client", { method: "POST", body: fd });
-      toast("Đã lưu OAuth Client.");
+      await api("/api/cloud/google/client", { method: "POST", body: fd });
+      toast("Đã lưu Google OAuth Client.");
       $("#gd-client-details").open = false;
       await loadState();
-    } catch (err) { $("#gd-msg").textContent = err.message; }
+    } catch (err) { $("#cloud-msg").textContent = err.message; }
   });
-  $("#btn-gd-login").addEventListener("click", async () => {
-    const btn = $("#btn-gd-login");
-    btn.disabled = true;
-    $("#gd-msg").textContent = "Đang mở trình duyệt để đăng nhập Google…";
+  $("#btn-od-save-client").addEventListener("click", async () => {
     try {
-      const r = await api("/api/gdrive/connect", { method: "POST" });
-      toast(`Đã kết nối ${r.email}`);
-      $("#gd-msg").textContent = "";
-      state.gdAccount = r.email;
+      await api("/api/cloud/microsoft/client", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ client_id: $("#od-cid").value, tenant: $("#od-tenant").value }),
+      });
+      toast("Đã lưu Microsoft Entra Client.");
+      $("#od-client-details").open = false;
       await loadState();
-      browseGdrive(r.email, "__root_menu__", "Google Drive");
+    } catch (err) { $("#cloud-msg").textContent = err.message; }
+  });
+  $("#btn-cloud-login").addEventListener("click", async () => {
+    const btn = $("#btn-cloud-login");
+    btn.disabled = true;
+    const scheme = state.cloudScheme;
+    $("#cloud-msg").textContent = "Đang mở trình duyệt để đăng nhập…";
+    try {
+      const r = await api(`/api/cloud/${scheme}/login`, { method: "POST" });
+      toast(`Đã kết nối ${r.account}`);
+      $("#cloud-msg").textContent = "";
+      state.cloudAccount = r.account;
+      await loadState();
+      browseCloud(scheme, r.account, "", scheme === "gdrive" ? "Google Drive" : "OneDrive");
     } catch (e) {
-      $("#gd-msg").textContent = e.message;
+      $("#cloud-msg").textContent = e.message;
     } finally {
       btn.disabled = false;
     }
   });
-  $("#btn-gd-add-folder").addEventListener("click", async () => {
-    if (!state.gdAccount || !state.gdCurrent || state.gdCurrent.id === "__root_menu__") return;
-    const uri = `gdrive://${state.gdAccount}/${state.gdCurrent.id}`;
-    await api("/api/roots/add", {
+  $("#btn-cloud-add-folder").addEventListener("click", async () => {
+    if (!state.cloudAccount || !state.cloudCurrent || !state.cloudCurrent.ref) return;
+    const label = state.cloudStack.slice(1).map((x) => x.name.split(" › ").pop()).join(" › ") || state.cloudCurrent.name;
+    const uri = `${state.cloudScheme}://${state.cloudAccount}/${state.cloudCurrent.ref}`;
+    const res = await api("/api/roots/add", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ path: uri, label: state.gdCurrent.name }),
+      body: JSON.stringify({ path: uri, label }),
     });
-    toast(`Đã thêm thư mục Drive: ${state.gdCurrent.name}`);
-    $("#modal-gdrive").classList.add("hidden");
+    if (res.nested_warning) toast(`⚠ ${res.nested_warning}`, "err");
+    else toast(`Đã thêm thư mục: ${label}`);
+    $("#modal-cloud-api").classList.add("hidden");
     await loadState();
   });
 
@@ -1093,8 +1140,8 @@
           det_imgsz: Number($("#set-imgsz").value),
           port: Number($("#set-port").value),
           network_workers: Number($("#set-net-workers").value),
-          gdrive_thumb_size: Number($("#set-gd-thumb").value),
-          gdrive_workers: Number($("#set-gd-workers").value),
+          cloud_index_size: Number($("#set-cloud-size").value),
+          thumb_cache_mb: Number($("#set-thumb-cache-mb").value),
           download_cloud_files: $("#set-download-cloud").checked,
           startup: {
             start_minimized: $("#set-start-min").checked,

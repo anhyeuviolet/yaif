@@ -1,4 +1,4 @@
-"""Cache thumbnail WebP trên đĩa — tránh giải mã lại ảnh từ NAS/đĩa/Google Drive."""
+"""Cache thumbnail WebP trên đĩa — tránh giải mã lại ảnh từ NAS/đĩa/đám mây."""
 
 from __future__ import annotations
 
@@ -8,12 +8,12 @@ import os
 import threading
 import time
 from pathlib import Path
-from typing import Callable, Optional
+from typing import Optional
 
 from PIL import Image
 
 from . import paths
-from .imaging import PREVIEW_MAX_SIDE, load_image, long_path, path_key, prepare_query
+from .imaging import PREVIEW_MAX_SIDE, load_image, long_path, path_key
 
 
 class ThumbCache:
@@ -86,19 +86,12 @@ class ThumbCache:
         self._write(p, data)
         return data
 
-    def get_or_create_gdrive(self, uri: str, mtime: int, fetcher: Callable[[], bytes],
-                             max_side: int = PREVIEW_MAX_SIDE) -> bytes:
-        key = self._key("gdrive", uri.lower(), mtime, 0, max_side)
-        p = self._path_for(key)
-        cached = self._read(p)
-        if cached is not None:
-            return cached
-        raw = fetcher()
-        with Image.open(io.BytesIO(raw)) as im:
-            img = prepare_query(im, max_side=max_side)
-        data = self._encode_webp(img)
-        self._write(p, data)
-        return data
+    def get_or_create_cloud(self, uri: str, mtime: int = 0,
+                            max_side: int = PREVIEW_MAX_SIDE) -> bytes:
+        from .cloud import cache as cloud_cache
+
+        img = cloud_cache.get_preview(uri, max_side, mtime or None)
+        return self._encode_webp(img)
 
     def evict_if_needed(self) -> int:
         if not self.dir.exists():
@@ -133,23 +126,26 @@ class ThumbCache:
             return {"count": 0, "size_bytes": 0, "max_bytes": self.max_bytes, "dir": str(self.dir)}
         count = 0
         total = 0
-        for p in self.dir.rglob("*.webp"):
-            try:
-                total += p.stat().st_size
-                count += 1
-            except OSError:
-                pass
+        for p in self.dir.rglob("*"):
+            if p.is_file() and p.suffix in (".webp", ".jpg"):
+                try:
+                    total += p.stat().st_size
+                    count += 1
+                except OSError:
+                    pass
         return {"count": count, "size_bytes": total, "max_bytes": self.max_bytes, "dir": str(self.dir)}
 
     def clear(self) -> int:
-        if not self.dir.exists():
-            return 0
+        from .cloud import cache as cloud_cache
+
         removed = 0
-        for p in self.dir.rglob("*"):
-            if p.is_file():
-                try:
-                    p.unlink()
-                    removed += 1
-                except OSError:
-                    pass
+        if self.dir.exists():
+            for p in self.dir.rglob("*"):
+                if p.is_file():
+                    try:
+                        p.unlink()
+                        removed += 1
+                    except OSError:
+                        pass
+        cloud_cache.clear()
         return removed

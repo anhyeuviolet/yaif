@@ -26,8 +26,16 @@ hiddenimports = [
     "imagefinder.legacy",
     "imagefinder.netdrive",
     "imagefinder.clouddrives",
-    "imagefinder.gdrive",
     "imagefinder.thumbs",
+    "imagefinder.cloud",
+    "imagefinder.cloud.registry",
+    "imagefinder.cloud.http",
+    "imagefinder.cloud.oauth",
+    "imagefinder.cloud.tokens",
+    "imagefinder.cloud.clients",
+    "imagefinder.cloud.cache",
+    "imagefinder.cloud.gdrive",
+    "imagefinder.cloud.onedrive",
     "pystray._win32",
     "uvicorn.logging",
     "uvicorn.loops",
@@ -38,6 +46,12 @@ hiddenimports = [
     "uvicorn.lifespan",
     "uvicorn.lifespan.on",
 ]
+
+# OAuth client của bản phát hành (tuỳ chọn): packaging/cloud_clients.json — CI tạo từ secrets.
+# Không có file -> user tự nhập client của mình trong app.
+_clients = os.path.join(ROOT, "packaging", "cloud_clients.json")
+if os.path.exists(_clients):
+    datas.append((_clients, "."))
 
 for pkg in ("faiss", "torchvision", "open_clip", "ultralytics", "webview", "pythonnet", "clr_loader",
             "transformers", "sentencepiece"):

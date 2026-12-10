@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import configparser
-import json
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -58,13 +57,16 @@ DEFAULTS: Dict[str, Dict[str, str]] = {
         "shares": "",
         "reconnect_on_start": "true",
     },
-    "GDRIVE": {
-        "client_id": "",
-        "client_secret": "",
-        "accounts": "",
-        "folder_labels": "{}",
-        "thumb_size": "1024",
-        "workers": "4",
+    "CLOUD": {
+        # OAuth client (rỗng = dùng biến môi trường / cloud_clients.json đóng gói kèm).
+        # Token đăng nhập KHÔNG nằm ở đây mà trong <data_dir>/cloud (mã hoá DPAPI).
+        "google_client_id": "",
+        "google_client_secret": "",
+        "microsoft_client_id": "",
+        "microsoft_tenant": "common",
+        "microsoft_scopes": "",  # rỗng = mặc định; cách nhau bằng dấu cách
+        "index_image_size": "1024",  # cạnh dài ảnh tải về khi index ảnh trên mây
+        "thumb_cache_mb": "512",  # giới hạn cache ảnh xem trước
     },
 }
 
@@ -346,69 +348,30 @@ class Config:
     def reconnect_on_start(self) -> bool:
         return self._bool("NETWORK", "reconnect_on_start")
 
-    # ---------------- GDRIVE ----------------
-    @property
-    def gdrive_client_id(self) -> str:
-        return self._get("GDRIVE", "client_id").strip()
+    # ---------------- CLOUD ----------------
+    def get_cloud(self, key: str) -> str:
+        return self.cp.get("CLOUD", key, fallback=DEFAULTS["CLOUD"].get(key, ""))
 
-    @gdrive_client_id.setter
-    def gdrive_client_id(self, v: str) -> None:
-        self._set("GDRIVE", "client_id", (v or "").strip())
-
-    @property
-    def gdrive_client_secret(self) -> str:
-        return self._get("GDRIVE", "client_secret").strip()
-
-    @gdrive_client_secret.setter
-    def gdrive_client_secret(self, v: str) -> None:
-        self._set("GDRIVE", "client_secret", (v or "").strip())
+    def set_cloud(self, key: str, value: Any) -> None:
+        if not self.cp.has_section("CLOUD"):
+            self.cp.add_section("CLOUD")
+        self._set("CLOUD", key, "" if value is None else value)
 
     @property
-    def gdrive_accounts(self) -> List[str]:
-        return self._split(self._get("GDRIVE", "accounts"))
+    def cloud_index_size(self) -> int:
+        return self._int("CLOUD", "index_image_size", 256, 2048)
 
-    def add_gdrive_account(self, account: str) -> None:
-        account = (account or "").strip()
-        if not account:
-            return
-        items = [x for x in self.gdrive_accounts if x.lower() != account.lower()]
-        self._set("GDRIVE", "accounts", "|".join(items + [account]))
-
-    def remove_gdrive_account(self, account: str) -> None:
-        items = [x for x in self.gdrive_accounts if x.lower() != (account or "").lower()]
-        self._set("GDRIVE", "accounts", "|".join(items))
+    @cloud_index_size.setter
+    def cloud_index_size(self, v: int) -> None:
+        self.set_cloud("index_image_size", max(256, min(2048, int(v))))
 
     @property
-    def gdrive_folder_labels(self) -> Dict[str, str]:
-        try:
-            v = json.loads(self._get("GDRIVE", "folder_labels") or "{}")
-            return v if isinstance(v, dict) else {}
-        except ValueError:
-            return {}
+    def thumb_cache_mb(self) -> int:
+        return self._int("CLOUD", "thumb_cache_mb", 16, 10240)
 
-    def set_gdrive_folder_label(self, uri: str, label: str) -> None:
-        labels = self.gdrive_folder_labels
-        if label:
-            labels[uri] = label
-        else:
-            labels.pop(uri, None)
-        self._set("GDRIVE", "folder_labels", json.dumps(labels, ensure_ascii=False))
-
-    @property
-    def gdrive_thumb_size(self) -> int:
-        return self._int("GDRIVE", "thumb_size", 256, 4096)
-
-    @gdrive_thumb_size.setter
-    def gdrive_thumb_size(self, v: int) -> None:
-        self._set("GDRIVE", "thumb_size", max(256, min(4096, int(v))))
-
-    @property
-    def gdrive_workers(self) -> int:
-        return self._int("GDRIVE", "workers", 1, 16)
-
-    @gdrive_workers.setter
-    def gdrive_workers(self, v: int) -> None:
-        self._set("GDRIVE", "workers", max(1, min(16, int(v))))
+    @thumb_cache_mb.setter
+    def thumb_cache_mb(self, v: int) -> None:
+        self.set_cloud("thumb_cache_mb", max(16, min(10240, int(v))))
 
     # ---------------- RECENT ----------------
     @property

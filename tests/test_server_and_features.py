@@ -194,9 +194,22 @@ def test_fastapi_server_endpoints(tmp_path, library, fake_embedder, monkeypatch)
     assert s_res.status_code == 200
     assert cfg.clip_model == "ViT-B-32-SigLIP2-256" and cfg.theme == "light"
 
-    # Google Drive client config
-    gd_res = client.post("/api/gdrive/client", data={"raw_json": json.dumps({"installed": {"client_id": "abc", "client_secret": "xyz"}})})
-    assert gd_res.status_code == 200 and gd_res.json()["client_configured"] is True
+    # Cloud status + Google/Microsoft client config
+    cs_res = client.get("/api/cloud/status")
+    assert cs_res.status_code == 200
+    assert "gdrive" in cs_res.json() and "onedrive" in cs_res.json()
+
+    gd_res = client.post(
+        "/api/cloud/google/client",
+        data={"raw_json": json.dumps({"installed": {"client_id": "abc.apps.googleusercontent.com", "client_secret": "xyz"}})},
+    )
+    assert gd_res.status_code == 200 and gd_res.json()["configured"] is True
+
+    od_res = client.post(
+        "/api/cloud/microsoft/client",
+        json={"client_id": "11111111-2222-3333-4444-555555555555", "tenant": "common"},
+    )
+    assert od_res.status_code == 200 and od_res.json()["configured"] is True
 
     # Clear cache
     c_res = client.post("/api/cache/clear")

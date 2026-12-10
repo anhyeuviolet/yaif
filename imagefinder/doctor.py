@@ -18,6 +18,10 @@ Fix-ImageFinder.bat.
 * ``verify`` tính lại embedding cho một số ảnh mẫu để phát hiện index bị lệch
   nội dung (lỗi của bản cũ: chunk bị ghi đè). ``--fix`` cắt index tại vị trí lệch
   đầu tiên; lần index sau các ảnh đó sẽ được index lại đúng.
+
+Ảnh trên mây (``gdrive://`` / ``onedrive://``) không có trên đĩa: ``repair
+--prune-missing``, ``verify`` và ``remap`` bỏ qua chúng (chỉ indexer gỡ ảnh trên mây,
+khi đã liệt kê đầy đủ thư mục).
 """
 
 from __future__ import annotations
@@ -27,11 +31,13 @@ import os
 import shutil
 import sys
 import time
+from contextlib import nullcontext
 from pathlib import Path
 from typing import List, Optional
 
 from . import paths
-from .drives import canonical_drive, is_gdrive_path
+from .cloud import drive_label, is_cloud
+from .drives import canonical_drive
 from .imaging import long_path, path_key
 
 SUBDIRS = (("global", "paths.jsonl", "global"), ("objects", "objects.jsonl", "objects"))
@@ -47,7 +53,7 @@ def _raw_counts(folder: Path, meta_name: str) -> dict:
 
     from .index_store import read_jsonl
 
-    info = {"index": None, "records": 0, "invalid": 0, "chunks": 0, "tmp": 0}
+    info = {"index": None, "records": 0, "invalid": 0, "chunks": 0, "tmp": 0, "drives": {}}
     p = folder / "index.faiss"
     if p.exists():
         try:
@@ -57,6 +63,12 @@ def _raw_counts(folder: Path, meta_name: str) -> dict:
     recs = read_jsonl(folder / meta_name)
     info["records"] = len(recs)
     info["invalid"] = sum(1 for r in recs if not r or not r.get("path"))
+    drives: dict = {}
+    for r in recs:
+        if r and r.get("path"):
+            d = canonical_drive(r.get("drive") or r["path"])
+            drives[d] = drives.get(d, 0) + 1
+    info["drives"] = drives
     info["chunks"] = len(list(folder.glob("index_chunk_*.faiss")))
     info["tmp"] = len(list(folder.glob("*.tmp"))) + len(list(folder.glob("*.new")))
     return info
@@ -74,6 +86,9 @@ def check(index_root: Path) -> bool:
         aligned = (c["index"] or 0) == c["records"]
         _log(f"[{sub}] vector={c['index']}  metadata={c['records']}  dòng hỏng={c['invalid']}  "
              f"chunk cũ={c['chunks']}  file tạm={c['tmp']}  -> {'OK' if aligned else 'LỆCH'}")
+        if c["drives"]:
+            _log("    " + ", ".join(f"{drive_label(d)}: {c['drives'][d]}"
+                                    for d in sorted(c["drives"], key=lambda x: (is_cloud(x), x.startswith("\\"), x.lower()))))
         if not aligned or c["invalid"] or c["chunks"]:
             ok = False
     if not found:
@@ -124,7 +139,7 @@ def repair(index_root: Path, prune_missing: bool = False) -> None:
                     drop.append(i)
                     continue
                 seen.add(key)
-                if prune_missing and not is_gdrive_path(r["path"]):
+                if prune_missing and not is_cloud(r["path"]):
                     drv = canonical_drive(r["path"])
                     if not os.path.exists(long_path(r["path"])) and os.path.isdir(drv + os.sep):
                         drop.append(i)
@@ -160,6 +175,8 @@ def remap(index_root: Path, old_prefix: str, new_prefix: str) -> int:
         raise ValueError("Tiền tố rỗng")
 
     def mapped(p: str) -> Optional[str]:
+        if is_cloud(p):
+            return None  # URI đám mây không đổi tiền tố
         k = path_key(p)
         if k == old_k or k.startswith(old_k + os.sep):
             rest = os.path.normpath(p)[len(old_k):].lstrip("\\/")
@@ -247,7 +264,6 @@ def import_cmd(src: Path, copy: bool, dest: Optional[Path]) -> int:
 def verify(index_root: Path, device: str = "cpu", samples: int = 24, fix: bool = False,
            threshold: float = 0.85) -> None:
     """Phát hiện index lệch nội dung bằng cách embed lại một số ảnh."""
-    from contextlib import nullcontext
     import numpy as np
 
     from .imaging import load_image
@@ -278,7 +294,7 @@ def verify(index_root: Path, device: str = "cpu", samples: int = 24, fix: bool =
                     return cache[i]
                 r = store.records[i]
                 s = None
-                if r and r.get("path") and not is_gdrive_path(r["path"]) and os.path.exists(long_path(r["path"])):
+                if r and r.get("path") and not is_cloud(r["path"]) and os.path.exists(long_path(r["path"])):
                     # Index cũ không xoay theo EXIF -> thử cả 2 cách, lấy giá trị tốt nhất.
                     for use_exif in (True, False):
                         try:
@@ -320,7 +336,6 @@ def verify(index_root: Path, device: str = "cpu", samples: int = 24, fix: bool =
                 mid = (lo + hi) // 2
                 g = good(mid)
                 if g is None:
-                    # Không kiểm được (file mất) -> thu hẹp an toàn về phía trái.
                     hi = mid
                 elif g:
                     lo = mid

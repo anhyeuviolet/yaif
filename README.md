@@ -4,7 +4,7 @@
 
 # Yet Another Image Finder
 
-**Tìm ảnh bằng ngữ nghĩa, vật thể và tiếng Việt — ngay trên máy, NAS SMB và Google Drive.**  
+**Tìm ảnh bằng ngữ nghĩa, vật thể và tiếng Việt — ngay trên máy, NAS SMB, Google Drive và OneDrive.**  
 *Desktop App hiện đại · Chạy hoàn toàn với tài khoản Windows thường (Zero-Admin) · Nhanh, riêng tư, bền bỉ.*
 
 [![Version](https://img.shields.io/badge/version-3.0.0-f59e0b?style=for-the-badge)](imagefinder/__init__.py)
@@ -18,7 +18,7 @@
 
 > *"Đừng nhớ tên file nữa — hãy tìm bức ảnh hoàng hôn ở Đà Lạt, chiếc hoá đơn tháng trước, hay một vật thể nhỏ nằm góc ảnh trong hàng chục nghìn tấm hình chỉ trong vài mili-giây."*
 
-**Yet Another Image Finder (v3.0.0)** thay thế hoàn toàn giao diện Tkinter + Gradio tách rời cũ bằng một **Desktop App Studio thống nhất** (FastAPI + WebView2 / Edge App Mode + System Tray), bổ sung **tìm kiếm tiếng Việt** (SigLIP 2 / XLM-RoBERTa), **khoanh vùng vật thể trực tiếp trên ảnh mẫu**, **cache thumbnail WebP**, và **kết nối trực tiếp Google Drive API** không cần cài client đồng bộ.
+**Yet Another Image Finder (v3.0.0)** kết hợp sức mạnh tìm kiếm ảnh ngữ nghĩa & vật thể với một **Desktop App Studio thống nhất** (FastAPI + WebView2 / Edge App Mode + System Tray), hỗ trợ **tìm kiếm tiếng Việt** (SigLIP 2 / XLM-RoBERTa), **khoanh vùng vật thể trực tiếp trên ảnh mẫu**, **cache thumbnail trên đĩa**, và **kết nối trực tiếp Google Drive API + OneDrive (Microsoft Graph)** không cần cài client đồng bộ.
 
 ---
 
@@ -41,7 +41,7 @@
 - **Chữ · Ảnh · Kết hợp Ảnh + Chữ**: tuỳ chỉnh thanh trượt trọng số Ảnh ↔ Chữ và **Negative Prompt** để loại trừ nội dung không mong muốn.
 - **Hỗ trợ tiếng Việt tự nhiên**: chọn preset **Google SigLIP 2** hoặc **Multilingual CLIP XLM-R** ngay trong cài đặt (vẫn giữ tương thích 100% index `ViT-B-32` cũ).
 - **Khoanh vùng & chọn vật thể tương tác**: YOLOv8 tự phát hiện các vật thể trên ảnh mẫu để bạn click chọn, hoặc kéo chuột **crop vùng bất kỳ** trên canvas.
-- **Bộ lọc thực chiến**: lọc theo nguồn (Local / SMB / Google Drive), thư mục con, nhãn YOLO, ngưỡng độ khớp (`%`), khử ảnh gần trùng (`pHash`).
+- **Bộ lọc thực chiến**: lọc theo nguồn (Local / SMB / Google Drive / OneDrive), thư mục con, nhãn YOLO, ngưỡng độ khớp (`%`), khử ảnh gần trùng (`pHash`).
 
 </td>
 </tr>
@@ -52,7 +52,7 @@
 - **Ổ cục bộ & Đường dẫn dài**: hỗ trợ chuẩn `\\?\` cho đường dẫn `> 260` ký tự và tự xoay ảnh đúng chuẩn EXIF.
 - **NAS / Ổ mạng SMB**: kết nối UNC `\\server\share` qua `WNetAddConnection2W` không cần gán ký tự ổ, lưu mật khẩu an toàn trong **Windows Credential Manager**, tự kết nối lại khi khởi động, mất mạng giữa chừng tự lưu phần đã index.
 - **Cloud đồng bộ sẵn**: tự dò thư mục OneDrive, Google Drive for desktop, Dropbox; mặc định bỏ qua file *chỉ-trên-mây* (Files On-Demand) để không kéo hàng trăm GB về máy.
-- **Google Drive API trực tiếp**: đăng nhập OAuth 2.0 PKCE, mã hoá token DPAPI, duyệt My Drive / Shared with me / Shared Drives, tải `thumbnailLink` nhẹ băng thông & đồng bộ tăng dần qua `changes.list`.
+- **Google Drive & OneDrive API trực tiếp**: đăng nhập OAuth 2.0 PKCE (không thêm SDK nặng), mã hoá token DPAPI, hỗ trợ cả tài khoản cá nhân & Microsoft 365 công ty, tự bỏ qua ảnh trùng với bản đồng bộ local và tải thumbnail tiết kiệm băng thông.
 
 </td>
 <td width="50%" valign="top">
@@ -60,7 +60,7 @@
 ### Lõi index bền bỉ & Doctor tự sửa
 - **Atomic Commit + Crash-safe**: vector FAISS và metadata JSONL ghi theo giao thức journal `rewrite.pending` + `fsync`, tắt ngang/mất điện không hỏng index.
 - **`IndexLock` chống xung đột**: khoá file non-blocking ngăn 2 tiến trình ghi đè index cùng lúc.
-- **Cache thumbnail WebP LRU**: lưu đệm ảnh thu nhỏ trên đĩa (mặc định tối đa 300 MB) giúp duyệt lại ảnh trên NAS và Google Drive tức thì.
+- **Cache thumbnail LRU trên đĩa**: lưu đệm ảnh thu nhỏ trên đĩa giúp duyệt lại ảnh trên NAS, Google Drive và OneDrive tức thì.
 - **Bộ công cụ `doctor`**: `check`, `repair`, `verify --fix` (kiểm tra lệch nội dung), `remap` (đổi `Z:\` sang `\\nas\share` không phải index lại), `import` (kế thừa bản portable cũ).
 
 </td>
@@ -76,10 +76,10 @@ flowchart LR
     UI["Desktop Studio UI (HTML/CSS/JS)"] <-->|REST + SSE| API["FastAPI Backend (127.0.0.1)"]
     Shell["Desktop Shell (WebView2 / Edge App Mode + Tray)"] --> UI
     API --> Search["SearchEngine (CLIP / SigLIP 2 + YOLO + FAISS)"]
-    API --> Cache["ThumbCache (WebP LRU)"]
+    API --> Cache["ThumbCache (WebP & Cloud LRU)"]
     API -->|Spawn + @@Events| Worker["Worker Subprocess (indexer / doctor)"]
     Worker --> Store["VectorStore (FAISS + JSONL + IndexLock)"]
-    Worker --> Sources["Local Disk · SMB/NAS · OneDrive · Google Drive API"]
+    Worker --> Sources["Local Disk · SMB/NAS · Google Drive API · OneDrive API"]
     Search --> Store
 ```
 
@@ -98,7 +98,7 @@ Chọn trực tiếp trong tab **Cài đặt & Model** của ứng dụng:
 | **Multilingual CLIP XLM-R** | `xlm-roberta-base-ViT-B-32` / `laion5b_s13b_b90k` | **Tiếng Việt** + 100+ ngôn ngữ | 512 | Nền tảng XLM-RoBERTa |
 
 > [!NOTE]
-> Đổi sang model khác (ví dụ từ `ViT-B-32` sang `SigLIP 2`) yêu cầu chọn thư mục index mới hoặc tạo lại index vì số chiều / không gian vector khác nhau.
+> Đổi sang model khác (ví dụ từ `ViT-B-32` sang `SigLIP 2`) yêu cầu chọn thư mục index mới hoặc tạo lại index cũ vì số chiều / không gian vector khác nhau.
 
 ---
 
@@ -109,7 +109,7 @@ Chọn trực tiếp trong tab **Cài đặt & Model** của ứng dụng:
 2. Chạy cài đặt — **không hỏi quyền Admin**, cài vào `%LOCALAPPDATA%\Programs\ImageFinder`.
    - Bản cài đã đóng gói sẵn Python, thư viện, model CLIP mặc định và YOLOv8s — chạy offline ngay lập tức.
    - Ở trang *Dữ liệu từ bản portable cũ*, bạn có thể chọn thư mục bản cũ để kế thừa index và cài đặt (hỗ trợ cài im lặng với `/LEGACYDIR="D:\ImageFinder"`).
-3. Mở **Yet Another Image Finder** → tab **Thư viện & Nguồn** → thêm thư mục / NAS / Google Drive → **Cập nhật index** → chuyển sang **Tìm kiếm**.
+3. Mở **Yet Another Image Finder** → tab **Thư viện & Nguồn** → thêm thư mục / NAS / Google Drive / OneDrive → **Cập nhật index** → chuyển sang **Tìm kiếm**.
 
 ### Cách 2: Chạy từ Source (Portable / Dev)
 Yêu cầu **Python 3.11+** (cài chế độ *Install for me only* là đủ, không cần Admin):
@@ -127,15 +127,16 @@ Sau đó vào **Cài đặt & Model › Thiết bị** chọn `auto` hoặc `cud
 
 ---
 
-## Kết nối Google Drive API & Ổ mạng
+## Kết nối Google Drive, OneDrive & Ổ mạng
 
-### Google Drive API (trực tiếp, không cần Drive for desktop)
-1. Trong Google Cloud Console, bật **Google Drive API** và tạo **OAuth 2.0 Client ID** loại **Desktop app**, tải file `client_secret_*.json`.
-2. Trong app: **Thư viện & Nguồn › 🔗 Google Drive API** → bấm **📄 Nhập client_secret.json** → **🔑 Đăng nhập Google mới**.
-3. Duyệt **My Drive**, **Shared with me**, hoặc **Shared Drives** → chọn thư mục ảnh → **Thêm thư mục đang mở vào thư viện**.
+### Google Drive & OneDrive API (trực tiếp, không cần cài app đồng bộ)
+1. Trong **Thư viện & Nguồn › 🔗 Google Drive / OneDrive (API)**:
+   - **Google Drive**: nhập file `client_secret_*.json` (OAuth Desktop app đã bật Google Drive API) hoặc Client ID/Secret.
+   - **OneDrive (Microsoft 365)**: nhập Application (client) ID từ Microsoft Entra (Public client, redirect `http://localhost`, quyền `Files.Read` + `offline_access`).
+2. Bấm **🔑 Đăng nhập tài khoản mới** → duyệt thư mục **My Drive / Shared drives / OneDrive** → **Thêm thư mục đang mở vào thư viện**.
 
 > [!TIP]
-> Token được mã hoá bằng **Windows DPAPI** (`CryptProtectData`) theo tài khoản Windows của bạn. Nếu mất mạng hoặc token hết hạn lúc index, app tự giữ nguyên dữ liệu cũ (không xoá nhầm ảnh Drive khỏi index).
+> Token được mã hoá bằng **Windows DPAPI** (`CryptProtectData`) theo tài khoản Windows của bạn. Nếu mất mạng hoặc token hết hạn lúc index, app tự giữ nguyên dữ liệu cũ (không xoá nhầm ảnh khỏi index), và tự bỏ qua các file đã có bản đồng bộ trên đĩa.
 
 ### Ổ mạng NAS / SMB
 - Dùng **🌐 Ổ mạng SMB…** để nhập `\\nas\photos` (hoặc chọn từ ổ đã map `Z:`).
@@ -169,7 +170,7 @@ python -m imagefinder doctor remap  --index index --from Z:\ --to \\nas\photos
 | Dữ liệu, index, cache, token DPAPI | `%LOCALAPPDATA%\ImageFinder` | Không |
 | Khởi động cùng Windows | `HKCU\...\CurrentVersion\Run` (dự phòng: Startup folder của user) | Không |
 | Backend nội bộ | Chỉ lắng nghe `127.0.0.1` (không kích hoạt Firewall) | Không |
-| Mật khẩu NAS & Token Google | Windows Credential Manager (`CredWriteW`) & DPAPI (`CryptProtectData`) | Không |
+| Mật khẩu NAS & Token Cloud | Windows Credential Manager (`CredWriteW`) & DPAPI (`CryptProtectData`) | Không |
 | Chỉ 1 phiên chạy | Mutex `Local\` + socket loopback `127.0.0.1` | Không |
 | Đường dẫn dài > 260 ký tự | Tiền tố Win32 `\\?\` (không cần sửa Registry HKLM) | Không |
 
@@ -184,14 +185,14 @@ imagefinder/
   server.py                  Backend FastAPI (REST + SSE real-time + dialogs)
   web/                       Giao diện Studio offline (index.html, app.css, app.js)
   search_app.py              Lõi tìm kiếm CLIP/SigLIP + FAISS + YOLO + crop/filter
-  indexer.py                 Quét ảnh (Local/SMB/Cloud/Google Drive) & tạo index
-  gdrive.py                  Google Drive API v3 (OAuth PKCE, DPAPI, changes.list)
+  indexer.py                 Quét ảnh (Local/SMB/Cloud/API) & tạo index
+  cloud/                     Google Drive API & OneDrive (Microsoft Graph) dùng chung
   thumbs.py                  Cache thumbnail WebP LRU trên đĩa
   index_store.py             FAISS + JSONL atomic commit, journal & IndexLock
   doctor.py                  Kiểm tra / sửa / verify / import / remap index
   models.py                  Nạp CLIP / SigLIP 2 / XLM-R / YOLO, tối ưu prompt
   imaging.py                 Đọc ảnh an toàn (EXIF transpose, JPEG draft, long_path)
-  drives.py                  Chuẩn hoá ổ đĩa / SMB / gdrive://
+  drives.py                  Chuẩn hoá ổ đĩa / SMB / gdrive:// / onedrive://
   netdrive.py                Kết nối SMB (WNetAddConnection2W) & Credential Manager
   clouddrives.py             Dò OneDrive / Google Drive / Dropbox & nhận diện placeholder
   legacy.py                  Kế thừa cài đặt & index từ bản portable cũ
@@ -201,7 +202,7 @@ imagefinder/
   winutil.py                 Quản lý tiến trình con, SingleInstance, cổng trống
 packaging/                   PyInstaller spec, script tải model
 installer/                   Inno Setup script (Tiếng Việt + Tiếng Anh)
-tests/                       Bộ kiểm thử pytest (50+ test cases, không cần torch)
+tests/                       Bộ kiểm thử pytest (140+ test cases, không cần torch)
 ```
 
 <details>
@@ -211,10 +212,9 @@ tests/                       Bộ kiểm thử pytest (50+ test cases, không c�
 index/global/index.faiss       IndexFlatIP (vector CLIP/SigLIP đã chuẩn hoá L2)
 index/global/paths.jsonl       {"path","drive","phash","mtime","size",...} — dòng i ↔ vector i
 index/objects/index.faiss      IndexFlatIP cho từng vật thể YOLO đã crop
-index/objects/objects.jsonl    {"path","box","wh","label","conf","drive","mtime","size",...}
+index/objects/objects.jsonl    {"path","box","wh","ref","label","conf","drive","mtime","size",...}
 index/objects/processed.jsonl  Ảnh đã chạy YOLO (tránh quét lại ảnh không có vật thể)
 index/*/meta.json              Phiên bản định dạng, model, pretrained, số lượng, dim
-index/gdrive_state.json        page_token & snapshot phục vụ đồng bộ tăng dần Drive
 ```
 
 </details>
@@ -237,4 +237,4 @@ GitHub Actions (`.github/workflows/build-windows.yml`) tự động chạy `pyte
 
 ## Việc tiếp theo
 
-Xem [TODO.md](TODO.md) để theo dõi danh sách kiểm thử thực tế trên Windows User thường và kế hoạch tích hợp trực tiếp **OneDrive (Microsoft Graph)** dùng chung kiến trúc cloud source.
+Xem [TODO.md](TODO.md) để theo dõi danh sách kiểm thử thực tế trên Windows User thường với tài khoản Google / OneDrive thật.
