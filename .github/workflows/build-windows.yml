@@ -174,7 +174,7 @@ jobs:
           $old = "$env:RUNNER_TEMP\oldportable_setup"
           New-Item -ItemType Directory -Force "$old\index\global" | Out-Null
           Set-Content "$old\imagefinder_config.ini" "[SCAN]`r`nbatch_size = 16`r`n" -Encoding utf8
-          $p = Start-Process $setup.FullName -ArgumentList "/VERYSILENT","/SUPPRESSMSGBOXES","/NORESTART","/TASKS=autostart,autostart\web","/LEGACYDIR=`"$old`"","/LOG=`"$env:RUNNER_TEMP\setup.log`"" -Wait -PassThru
+          $p = Start-Process $setup.FullName -ArgumentList "/VERYSILENT","/SUPPRESSMSGBOXES","/NORESTART","/TASKS=autostart","/LEGACYDIR=`"$old`"","/LOG=`"$env:RUNNER_TEMP\setup.log`"" -Wait -PassThru
           if ($p.ExitCode -ne 0) { Get-Content "$env:RUNNER_TEMP\setup.log" -Tail 40; throw "setup exit $($p.ExitCode)" }
           $marker = "$env:LOCALAPPDATA\ImageFinder\legacy_import.txt"
           if (-not (Test-Path $marker)) { Get-Content "$env:RUNNER_TEMP\setup.log" -Tail 40; throw "legacy marker not written" }

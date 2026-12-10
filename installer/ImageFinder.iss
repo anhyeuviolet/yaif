@@ -58,11 +58,10 @@ vietnamese.GroupShortcuts=Lối tắt:
 vietnamese.TaskDesktop=Tạo biểu tượng trên Desktop
 vietnamese.GroupStartup=Khởi động cùng Windows (chỉ cho tài khoản này, không cần Admin):
 vietnamese.TaskAutostart=Tự chạy Yet Another Image Finder khi đăng nhập Windows (ẩn dưới khay hệ thống)
-vietnamese.TaskAutoWeb=Tự bật Web tìm kiếm để tìm ảnh được ngay
 vietnamese.TaskAutoIndex=Tự cập nhật index cho ảnh mới (chạy nền)
 vietnamese.LaunchApp=Mở Yet Another Image Finder ngay
 vietnamese.AskDeleteData=Xoá luôn dữ liệu của Yet Another Image Finder (index ảnh, cài đặt, model đã tải)?%n%n%1%n%nChọn "No" để giữ lại (cài lại sẽ dùng tiếp được).
-vietnamese.StartupNote=Có thể bật/tắt lại bất kỳ lúc nào trong app: tab "Khởi động cùng Windows".
+vietnamese.StartupNote=Có thể bật/tắt lại bất kỳ lúc nào trong app: tab "Cài đặt & Model".
 vietnamese.LegacyTitle=Dữ liệu từ bản portable cũ
 vietnamese.LegacyDesc=Đã dùng bản portable (run_portable.bat) trước đây?
 vietnamese.LegacySub=Có thể dùng tiếp index ảnh và cài đặt của bản cũ, không phải index lại từ đầu.
@@ -78,11 +77,10 @@ english.GroupShortcuts=Shortcuts:
 english.TaskDesktop=Create a desktop icon
 english.GroupStartup=Start with Windows (this account only, no admin rights needed):
 english.TaskAutostart=Start Yet Another Image Finder when I sign in (hidden in the system tray)
-english.TaskAutoWeb=Start the search web page automatically
 english.TaskAutoIndex=Update the index for new images in the background
 english.LaunchApp=Launch Yet Another Image Finder
 english.AskDeleteData=Also delete Yet Another Image Finder data (image index, settings, downloaded models)?%n%n%1%n%nChoose "No" to keep it for a later reinstall.
-english.StartupNote=You can change this any time in the app: "Start with Windows" tab.
+english.StartupNote=You can change this any time in the app: "Settings & Models" tab.
 english.LegacyTitle=Data from the old portable version
 english.LegacyDesc=Have you used the portable version (run_portable.bat) before?
 english.LegacySub=Its image index and settings can be reused, no need to index everything again.
@@ -98,7 +96,6 @@ english.LegacyNotFound=No imagefinder_config.ini or index folder found in:%n%1%n
 [Tasks]
 Name: "desktopicon"; Description: "{cm:TaskDesktop}"; GroupDescription: "{cm:GroupShortcuts}"
 Name: "autostart"; Description: "{cm:TaskAutostart}"; GroupDescription: "{cm:GroupStartup}"
-Name: "autostart\web"; Description: "{cm:TaskAutoWeb}"
 Name: "autostart\index"; Description: "{cm:TaskAutoIndex}"; Flags: unchecked
 
 [Files]
@@ -127,7 +124,6 @@ Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Explorer\StartupA
 
 [INI]
 Filename: "{localappdata}\ImageFinder\imagefinder_config.ini"; Section: "STARTUP"; Key: "start_minimized"; String: "true"; Check: ShouldWriteStartupIni
-Filename: "{localappdata}\ImageFinder\imagefinder_config.ini"; Section: "STARTUP"; Key: "start_search_server"; String: "{code:TaskFlag|autostart\web}"; Check: ShouldWriteStartupIni
 Filename: "{localappdata}\ImageFinder\imagefinder_config.ini"; Section: "STARTUP"; Key: "auto_index_on_start"; String: "{code:TaskFlag|autostart\index}"; Check: ShouldWriteStartupIni
 
 [Run]
