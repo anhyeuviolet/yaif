@@ -280,6 +280,23 @@ class DesktopController:
             self.app_state.bus.log(f"Không bắt đầu index được: {e}")
             self.show_window()
 
+    def is_busy(self) -> bool:
+        if self.app_state is None:
+            return False
+        jobs = self.app_state.jobs.snapshot()
+        return bool(jobs["index"]["running"] or jobs["doctor"]["running"])
+
+    def request_graceful_quit(self) -> bool:
+        """Thoát êm khi bộ cài yêu cầu — từ chối nếu đang index hoặc bảo trì index."""
+        if self.is_busy():
+            if self.app_state is not None:
+                self.app_state.bus.log("⚠ Bỏ qua yêu cầu thoát từ bộ cài vì đang có tác vụ index hoặc bảo trì.")
+            return False
+        if self.app_state is not None:
+            self.app_state.bus.log("ℹ Đang thoát êm theo yêu cầu từ bộ cài…")
+        threading.Thread(target=self.quit_app, daemon=True, name="graceful-quit").start()
+        return True
+
     def quit_app(self) -> None:
         if self._quitting.is_set():
             return
@@ -392,7 +409,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     ctrl.server = server
     ctrl.url = f"http://127.0.0.1:{port}"
 
-    inst.listen(ctrl.show_window)
+    inst.listen(ctrl.show_window, on_quit=ctrl.request_graceful_quit)
     threading.Thread(target=_startup_background, args=(ctrl, auto), daemon=True).start()
 
     start_hidden = auto and cfg.get_startup("start_minimized") and tray.available

@@ -117,9 +117,16 @@ class SingleInstance:
     def __init__(self, name: str = APP_NAME):
         self.name = name
         self._mutex = None
+        self._quit_event = None
+        self._quit_thread: Optional[threading.Thread] = None
+        self._stop_event = threading.Event()
         self._server: Optional[socket.socket] = None
         self._port_file = paths.data_dir() / f".{name.lower()}.port"
         self._lock_fh = None
+
+    def quit_event_name(self) -> str:
+        user = os.environ.get("USERNAME", "user")
+        return f"Local\\{self.name}-Quit-{user}"
 
     def acquire(self) -> bool:
         if os.name == "nt":
@@ -143,7 +150,9 @@ class SingleInstance:
         except OSError:
             return False
 
-    def listen(self, on_show: Callable[[], None]) -> None:
+    def listen(self, on_show: Callable[[], None],
+               on_quit: Optional[Callable[[], bool]] = None) -> None:
+        self._stop_event.clear()
         try:
             srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
             srv.bind(("127.0.0.1", 0))
@@ -151,22 +160,70 @@ class SingleInstance:
             self._server = srv
             self._port_file.write_text(str(srv.getsockname()[1]), encoding="ascii")
         except OSError:
-            return
+            srv = None
 
-        def loop():
-            while True:
-                try:
-                    conn, _ = srv.accept()
-                except OSError:
-                    return
-                with conn:
+        if srv is not None:
+            def loop():
+                while True:
                     try:
-                        if conn.recv(16).startswith(b"SHOW"):
-                            on_show()
+                        conn, _ = srv.accept()
                     except OSError:
-                        pass
+                        return
+                    with conn:
+                        try:
+                            cmd = conn.recv(16)
+                            if cmd.startswith(b"SHOW"):
+                                on_show()
+                            elif cmd.startswith(b"QUIT"):
+                                if on_quit is None:
+                                    conn.sendall(b"UNSUPPORTED\n")
+                                else:
+                                    accepted = False
+                                    try:
+                                        accepted = bool(on_quit())
+                                    except Exception:
+                                        accepted = False
+                                    conn.sendall(b"OK\n" if accepted else b"BUSY\n")
+                        except OSError:
+                            pass
 
-        threading.Thread(target=loop, daemon=True).start()
+            threading.Thread(target=loop, daemon=True, name="single-instance-ipc").start()
+
+        if os.name == "nt" and on_quit is not None:
+            self._start_win_quit_event(on_quit)
+
+    def _start_win_quit_event(self, on_quit: Callable[[], bool]) -> None:
+        try:
+            import ctypes
+            from ctypes import wintypes
+
+            k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            k32.CreateEventW.argtypes = [ctypes.c_void_p, wintypes.BOOL, wintypes.BOOL, wintypes.LPCWSTR]
+            k32.CreateEventW.restype = wintypes.HANDLE
+            k32.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+            k32.WaitForSingleObject.restype = wintypes.DWORD
+            ev = k32.CreateEventW(None, False, False, self.quit_event_name())
+            if not ev:
+                return
+            self._quit_event = ev
+
+            def watcher():
+                while not self._stop_event.is_set():
+                    rc = k32.WaitForSingleObject(ev, 500)
+                    if self._stop_event.is_set():
+                        return
+                    if rc == 0:  # WAIT_OBJECT_0
+                        try:
+                            if on_quit():
+                                return
+                        except Exception:
+                            pass
+
+            t = threading.Thread(target=watcher, daemon=True, name="single-instance-quit-ev")
+            self._quit_thread = t
+            t.start()
+        except Exception:
+            pass
 
     def signal_existing(self) -> bool:
         try:
@@ -177,12 +234,87 @@ class SingleInstance:
         except (OSError, ValueError):
             return False
 
+    def request_quit(self, timeout: float = 2.0) -> str:
+        """Yêu cầu phiên bản đang chạy thoát êm qua socket cục bộ.
+
+        Trả về: ``"ok"`` | ``"busy"`` | ``"unsupported"`` | ``"unreachable"``.
+        """
+        try:
+            port = int(self._port_file.read_text(encoding="ascii").strip())
+            with socket.create_connection(("127.0.0.1", port), timeout=timeout) as c:
+                c.settimeout(timeout)
+                c.sendall(b"QUIT")
+                reply = c.recv(32).decode("ascii", errors="ignore").strip().lower()
+                if reply in ("ok", "busy", "unsupported"):
+                    return reply
+                return "unsupported"
+        except (OSError, ValueError):
+            return "unreachable"
+
+    def signal_quit_event(self) -> bool:
+        """Bật Win32 Named Event ``Local\\<name>-Quit-<user>`` để báo app đang chạy thoát êm."""
+        if os.name != "nt":
+            return False
+        try:
+            import ctypes
+            from ctypes import wintypes
+
+            k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            k32.OpenEventW.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.LPCWSTR]
+            k32.OpenEventW.restype = wintypes.HANDLE
+            k32.SetEvent.argtypes = [wintypes.HANDLE]
+            k32.SetEvent.restype = wintypes.BOOL
+            k32.CloseHandle.argtypes = [wintypes.HANDLE]
+            k32.CloseHandle.restype = wintypes.BOOL
+            EVENT_MODIFY_STATE = 0x0002
+            h = k32.OpenEventW(EVENT_MODIFY_STATE, False, self.quit_event_name())
+            if not h:
+                return False
+            try:
+                return bool(k32.SetEvent(h))
+            finally:
+                k32.CloseHandle(h)
+        except Exception:
+            return False
+
     def release(self) -> None:
+        self._stop_event.set()
         if self._server:
             try:
                 self._server.close()
             except OSError:
                 pass
+            self._server = None
+        if os.name == "nt" and self._quit_event:
+            try:
+                import ctypes
+                from ctypes import wintypes
+
+                k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+                k32.SetEvent.argtypes = [wintypes.HANDLE]
+                k32.SetEvent.restype = wintypes.BOOL
+                k32.CloseHandle.argtypes = [wintypes.HANDLE]
+                k32.CloseHandle.restype = wintypes.BOOL
+                k32.SetEvent(self._quit_event)
+                if self._quit_thread is not None and self._quit_thread.is_alive():
+                    self._quit_thread.join(timeout=1.5)
+                k32.CloseHandle(self._quit_event)
+            except Exception:
+                pass
+            self._quit_event = None
+            self._quit_thread = None
+        if os.name == "nt" and self._mutex:
+            try:
+                import ctypes
+                from ctypes import wintypes
+
+                k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+                k32.CloseHandle.argtypes = [wintypes.HANDLE]
+                k32.CloseHandle.restype = wintypes.BOOL
+                k32.CloseHandle(self._mutex)
+            except Exception:
+                pass
+            self._mutex = None
         try:
             self._port_file.unlink()
         except OSError:

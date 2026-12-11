@@ -29,7 +29,7 @@ import numpy as np
 from . import paths
 from .cloud import CloudAuthError, CloudURI, drive_label, is_cloud
 from .drives import canonical_drive, condense_drives, drive_matches
-from .imaging import long_path
+from .imaging import long_path, short_path
 
 GLOBAL_MODE = "Toàn ảnh"
 OBJECT_MODE = "Theo vật thể (YOLO)"
@@ -593,6 +593,75 @@ def open_cloud(path: str, folder: bool = False,
     return f"🌐 Đã mở `{name}` trên trình duyệt"
 
 
+def _shell_open_and_select_win(win_path: str) -> bool:
+    """Mở Windows Explorer và chọn đúng file bằng Win32 SHOpenFolderAndSelectItems.
+
+    Hoạt động tin cậy với đường dẫn mạng UNC/SMB (``\\\\server\\share\\...``),
+    tên thư mục/file chứa dấu cách, dấu phẩy hoặc ký tự Unicode — tránh lỗi
+    ``explorer /select,...`` bị mở nhầm sang thư mục Documents.
+    """
+    import ctypes
+    from ctypes import wintypes
+
+    ok = False
+
+    def _worker() -> None:
+        nonlocal ok
+        ole32 = ctypes.WinDLL("ole32")
+        shell32 = ctypes.WinDLL("shell32")
+
+        ole32.CoInitializeEx.argtypes = [ctypes.c_void_p, wintypes.DWORD]
+        ole32.CoInitializeEx.restype = ctypes.c_long
+        ole32.CoUninitialize.argtypes = []
+        ole32.CoUninitialize.restype = None
+
+        shell32.ILCreateFromPathW.argtypes = [wintypes.LPCWSTR]
+        shell32.ILCreateFromPathW.restype = ctypes.c_void_p
+        shell32.ILFree.argtypes = [ctypes.c_void_p]
+        shell32.ILFree.restype = None
+        shell32.SHOpenFolderAndSelectItems.argtypes = [
+            ctypes.c_void_p, wintypes.UINT, ctypes.c_void_p, wintypes.DWORD,
+        ]
+        shell32.SHOpenFolderAndSelectItems.restype = ctypes.c_long
+
+        hr_co = ole32.CoInitializeEx(None, 0x2)  # COINIT_APARTMENTTHREADED
+        co_inited = hr_co in (0, 1)  # S_OK or S_FALSE
+        try:
+            pidl = shell32.ILCreateFromPathW(win_path)
+            if not pidl:
+                return
+            try:
+                hr = shell32.SHOpenFolderAndSelectItems(pidl, 0, None, 0)
+                ok = (hr == 0)
+            finally:
+                shell32.ILFree(pidl)
+        except Exception:
+            ok = False
+        finally:
+            if co_inited:
+                ole32.CoUninitialize()
+
+    t = threading.Thread(target=_worker, daemon=True)
+    t.start()
+    t.join(timeout=8.0)
+    return ok
+
+
+def _open_in_explorer_win(path: str) -> None:
+    """Mở thư mục chứa file trên Windows (hỗ trợ cả Local và UNC/SMB)."""
+    win_path = os.path.normpath(short_path(path))
+    if _shell_open_and_select_win(win_path):
+        return
+    # Dự phòng 1: truyền chuỗi lệnh thô cho explorer.exe để KHÔNG bọc dấu ngoặc kép
+    # quanh "/select," (tránh explorer mở nhầm sang Documents với đường dẫn UNC/có dấu cách).
+    if "," not in win_path and '"' not in win_path:
+        subprocess.Popen(f'explorer.exe /select,"{win_path}"')
+        return
+    # Dự phòng 2: mở thẳng thư mục cha nếu đường dẫn có dấu phẩy / ký tự đặc biệt.
+    parent = os.path.dirname(win_path) or win_path
+    os.startfile(parent)  # type: ignore[attr-defined]
+
+
 def open_in_explorer(path: str, links: Optional[Dict[str, Tuple[str, str]]] = None) -> str:
     if not path:
         return "⚠️ Chưa chọn ảnh."
@@ -603,7 +672,7 @@ def open_in_explorer(path: str, links: Optional[Dict[str, Tuple[str, str]]] = No
         return f"⚠️ File không còn tồn tại: `{p}`"
     try:
         if os.name == "nt":
-            subprocess.Popen(["explorer", f"/select,{p}"])
+            _open_in_explorer_win(path)
         elif sys.platform == "darwin":
             subprocess.Popen(["open", "-R", str(p)])
         else:
@@ -620,7 +689,7 @@ def open_file(path: str, links: Optional[Dict[str, Tuple[str, str]]] = None) -> 
         return "⚠️ Chưa chọn ảnh hoặc file không còn tồn tại."
     try:
         if os.name == "nt":
-            os.startfile(path)  # type: ignore[attr-defined]
+            os.startfile(os.path.normpath(short_path(path)))  # type: ignore[attr-defined]
         else:
             subprocess.Popen(["xdg-open", path])
         return f"🖼️ Đã mở `{Path(path).name}`"

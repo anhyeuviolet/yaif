@@ -205,3 +205,103 @@ def test_update_and_yolo_server_endpoints(tmp_path, monkeypatch):
     finally:
         paths.is_portable.cache_clear()
         paths.data_dir.cache_clear()
+
+
+def test_single_instance_graceful_quit_ipc_and_event(tmp_path, monkeypatch):
+    import os
+    from imagefinder.winutil import SingleInstance
+
+    monkeypatch.setenv("IMAGEFINDER_DATA_DIR", str(tmp_path))
+    paths.is_portable.cache_clear()
+    paths.data_dir.cache_clear()
+    try:
+        busy = [True]
+        quit_called = threading.Event()
+
+        def on_quit() -> bool:
+            if busy[0]:
+                return False
+            quit_called.set()
+            return True
+
+        inst = SingleInstance(name=f"ImageFinderTest_{os.getpid()}")
+        inst.listen(lambda: None, on_quit=on_quit)
+        try:
+            # Khi đang bận (index/doctor) -> từ chối thoát
+            assert inst.request_quit() == "busy"
+            assert not quit_called.is_set()
+
+            if os.name == "nt":
+                assert inst.signal_quit_event() is True
+                assert not quit_called.wait(timeout=0.3)
+
+            # Khi rảnh -> chấp nhận thoát êm
+            busy[0] = False
+            assert inst.request_quit() == "ok"
+            assert quit_called.wait(timeout=1.0)
+
+            # Thử lại qua Win32 Named Event với instance mới
+            if os.name == "nt":
+                quit_called2 = threading.Event()
+                inst2 = SingleInstance(name=f"ImageFinderTestEv_{os.getpid()}")
+                inst2.listen(lambda: None, on_quit=lambda: (quit_called2.set() or True))
+                try:
+                    assert inst2.signal_quit_event() is True
+                    assert quit_called2.wait(timeout=1.5)
+                finally:
+                    inst2.release()
+        finally:
+            inst.release()
+        assert inst.request_quit() == "unreachable"
+    finally:
+        paths.is_portable.cache_clear()
+        paths.data_dir.cache_clear()
+
+
+def test_desktop_controller_request_graceful_quit(tmp_path):
+    from types import SimpleNamespace
+    from imagefinder.desktop import DesktopController
+
+    cfg = Config(tmp_path / "cfg.ini")
+    ctrl = DesktopController(cfg)
+    quit_done = threading.Event()
+    ctrl.quit_app = lambda: quit_done.set()
+
+    class FakeJobs:
+        def __init__(self, idx_running=False, doc_running=False):
+            self.idx_running = idx_running
+            self.doc_running = doc_running
+
+        def snapshot(self):
+            return {
+                "index": {"running": self.idx_running},
+                "doctor": {"running": self.doc_running},
+            }
+
+    logs = []
+    fake_bus = SimpleNamespace(log=lambda m: logs.append(m))
+    ctrl.app_state = SimpleNamespace(jobs=FakeJobs(idx_running=True), bus=fake_bus)
+    assert ctrl.is_busy() is True
+    assert ctrl.request_graceful_quit() is False
+    assert not quit_done.wait(timeout=0.2)
+
+    ctrl.app_state = SimpleNamespace(jobs=FakeJobs(doc_running=True), bus=fake_bus)
+    assert ctrl.is_busy() is True
+    assert ctrl.request_graceful_quit() is False
+    assert not quit_done.wait(timeout=0.2)
+
+    ctrl.app_state = SimpleNamespace(jobs=FakeJobs(False, False), bus=fake_bus)
+    assert ctrl.is_busy() is False
+    assert ctrl.request_graceful_quit() is True
+    assert quit_done.wait(timeout=1.0)
+
+
+def test_installer_script_has_safe_preinstall_close():
+    from pathlib import Path
+
+    iss = (Path(__file__).resolve().parent.parent / "installer" / "ImageFinder.iss").read_text(encoding="utf-8")
+    assert "function PrepareToInstall(" in iss
+    assert "ImageFinderWorker.exe" in iss
+    assert "Local\\{#AppRunName}-Quit-" in iss
+    assert "WorkerRunningPrompt" in iss
+    assert "WorkerRunningAbort" in iss

@@ -496,9 +496,15 @@ def create_app(cfg: Optional[Config] = None, index_dir: Optional[Path] = None,
     app = FastAPI(title=APP_DISPLAY_NAME, version=__version__)
     app.state.app_state = state
 
+    class _NoCacheStaticFiles(StaticFiles):
+        async def get_response(self, path: str, scope):
+            resp = await super().get_response(path, scope)
+            resp.headers["Cache-Control"] = "no-cache"
+            return resp
+
     web_root = paths.web_dir()
     if web_root.is_dir():
-        app.mount("/static", StaticFiles(directory=str(web_root)), name="static")
+        app.mount("/static", _NoCacheStaticFiles(directory=str(web_root)), name="static")
     assets_root = paths.bundle_dir() / "assets"
     if assets_root.is_dir():
         app.mount("/assets", StaticFiles(directory=str(assets_root)), name="assets")

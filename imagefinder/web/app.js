@@ -731,8 +731,14 @@
       state.selectedHitIndex = state.hits.length ? 0 : -1;
       $("#search-status").textContent = `${res.message} · ${res.elapsed_ms} ms`;
       renderHits();
-      if (state.hits.length) selectHit(0);
-      else $("#inspector").classList.add("hidden");
+      const sc = $("#results-scroll");
+      if (sc) sc.scrollTop = 0;
+      if (state.hits.length) {
+        if (window.innerWidth > 1180) selectHit(0);
+        else $("#inspector").classList.add("hidden");
+      } else {
+        $("#inspector").classList.add("hidden");
+      }
     } catch (e) {
       toast(e.message, "err");
       $("#search-status").textContent = `❌ ${e.message}`;

@@ -13,6 +13,7 @@
 #endif
 #define AppName "Yet Another Image Finder"
 #define AppExe "ImageFinder.exe"
+#define WorkerExe "ImageFinderWorker.exe"
 #define AppRunName "ImageFinder"
 #ifndef SourceDir
   #define SourceDir "..\dist\ImageFinder"
@@ -73,6 +74,9 @@ vietnamese.LegacyDirSub=Lần mở đầu tiên, Yet Another Image Finder sẽ d
 vietnamese.LegacyDirLabel=Thư mục bản cũ:
 vietnamese.LegacyDirMissing=Thư mục không tồn tại:%n%1
 vietnamese.LegacyNotFound=Không thấy imagefinder_config.ini hay thư mục index trong:%n%1%n%nVẫn dùng thư mục này?
+vietnamese.WorkerRunningPrompt=Yet Another Image Finder đang cập nhật hoặc bảo trì index (ImageFinderWorker.exe).%n%nVui lòng đợi tác vụ hoàn tất hoặc dừng trong ứng dụng, sau đó bấm "Retry" để tiếp tục cài đặt, hoặc "Cancel" để huỷ.
+vietnamese.WorkerRunningAbort=Không thể cài đặt khi Yet Another Image Finder đang cập nhật hoặc bảo trì index. Hãy đợi xong hoặc dừng tác vụ index rồi thử lại.
+vietnamese.AppStillRunningAbort=Không thể đóng Yet Another Image Finder đang chạy (%1). Vui lòng thoát ứng dụng thủ công rồi chạy lại bộ cài.
 english.GroupShortcuts=Shortcuts:
 english.TaskDesktop=Create a desktop icon
 english.GroupStartup=Start with Windows (this account only, no admin rights needed):
@@ -92,6 +96,9 @@ english.LegacyDirSub=On first launch Yet Another Image Finder reuses the old ind
 english.LegacyDirLabel=Old folder:
 english.LegacyDirMissing=Folder does not exist:%n%1
 english.LegacyNotFound=No imagefinder_config.ini or index folder found in:%n%1%n%nUse this folder anyway?
+english.WorkerRunningPrompt=Yet Another Image Finder is currently indexing or maintaining the index (ImageFinderWorker.exe).%n%nPlease wait for it to finish or stop it in the app, then click "Retry" to continue installing, or "Cancel" to abort.
+english.WorkerRunningAbort=Cannot install while Yet Another Image Finder is indexing or maintaining the index. Please wait for it to finish or stop it, then try again.
+english.AppStillRunningAbort=Could not close the running Yet Another Image Finder (%1). Please exit the app manually and run the installer again.
 
 [Tasks]
 Name: "desktopicon"; Description: "{cm:TaskDesktop}"; GroupDescription: "{cm:GroupShortcuts}"
@@ -133,12 +140,93 @@ Filename: "{app}\{#AppExe}"; Flags: nowait skipifnotsilent; Check: WantsRelaunch
 [UninstallRun]
 ; Chỉ dừng tiến trình của chính user (không cần quyền Admin).
 Filename: "{sys}\taskkill.exe"; Parameters: "/F /T /IM {#AppExe}"; Flags: runhidden; RunOnceId: "KillApp"
-Filename: "{sys}\taskkill.exe"; Parameters: "/F /T /IM ImageFinderWorker.exe"; Flags: runhidden; RunOnceId: "KillWorker"
+Filename: "{sys}\taskkill.exe"; Parameters: "/F /T /IM {#WorkerExe}"; Flags: runhidden; RunOnceId: "KillWorker"
 
 [Code]
+const
+  EVENT_MODIFY_STATE = $0002;
+
+function OpenEventW(dwDesiredAccess: DWORD; bInheritHandle: BOOL; lpName: string): THandle;
+  external 'OpenEventW@kernel32.dll stdcall';
+function SetEvent(hEvent: THandle): BOOL;
+  external 'SetEvent@kernel32.dll stdcall';
+function CloseHandle(hObject: THandle): BOOL;
+  external 'CloseHandle@kernel32.dll stdcall';
+
 var
   LegacyAskPage: TInputOptionWizardPage;
   LegacyDirPage: TInputDirWizardPage;
+
+function IsProcessRunning(ExeName: String): Boolean;
+var
+  WbemLocator, WMIService, WbemObjectSet: Variant;
+  OutFile: String;
+  OutText: AnsiString;
+  ResultCode: Integer;
+begin
+  Result := False;
+  try
+    WbemLocator := CreateOleObject('WbemScripting.SWbemLocator');
+    WMIService := WbemLocator.ConnectServer('localhost', 'root\CIMV2');
+    WbemObjectSet := WMIService.ExecQuery('SELECT ProcessId FROM Win32_Process WHERE Name="' + ExeName + '"');
+    Result := (not VarIsNull(WbemObjectSet)) and (WbemObjectSet.Count > 0);
+    Exit;
+  except
+    Log('WMI process check failed for ' + ExeName + ', falling back to tasklist');
+  end;
+
+  OutFile := ExpandConstant('{tmp}\if_proc_check.txt');
+  DeleteFile(OutFile);
+  if Exec(ExpandConstant('{cmd}'),
+          '/C ""' + ExpandConstant('{sys}\tasklist.exe') + '" /NH /FO CSV /FI "IMAGENAME eq ' + ExeName + '" > "' + OutFile + '""',
+          '', SW_HIDE, ewWaitUntilTerminated, ResultCode) then
+  begin
+    if LoadStringFromFile(OutFile, OutText) then
+      Result := Pos(LowerCase('"' + ExeName + '"'), LowerCase(String(OutText))) > 0;
+  end;
+  DeleteFile(OutFile);
+end;
+
+function SignalAppQuitEvent(): Boolean;
+var
+  User, EvName: String;
+  Handle: THandle;
+begin
+  Result := False;
+  User := Trim(GetEnv('USERNAME'));
+  if User = '' then
+    User := 'user';
+  EvName := 'Local\{#AppRunName}-Quit-' + User;
+  Handle := OpenEventW(EVENT_MODIFY_STATE, False, EvName);
+  if Handle <> 0 then
+  begin
+    try
+      Result := SetEvent(Handle);
+      if Result then
+        Log('Signaled graceful quit event: ' + EvName);
+    finally
+      CloseHandle(Handle);
+    end;
+  end;
+end;
+
+function WaitForProcessExit(ExeName: String; TimeoutMs: Integer): Boolean;
+var
+  Elapsed: Integer;
+begin
+  Elapsed := 0;
+  while IsProcessRunning(ExeName) do
+  begin
+    if Elapsed >= TimeoutMs then
+    begin
+      Result := False;
+      Exit;
+    end;
+    Sleep(200);
+    Elapsed := Elapsed + 200;
+  end;
+  Result := True;
+end;
 
 function TaskFlag(Param: String): String;
 begin
@@ -241,6 +329,74 @@ begin
     Log('Legacy portable folder: ' + Dir)
   else
     Log('Cannot write legacy_import.txt');
+end;
+
+function PrepareToInstall(var NeedsRestart: Boolean): String;
+var
+  ResultCode: Integer;
+  Signaled: Boolean;
+begin
+  Result := '';
+
+  { 1. Không bao giờ cài đè hoặc kill khi tiến trình index/bảo trì đang chạy. }
+  while IsProcessRunning('{#WorkerExe}') do
+  begin
+    Log('Worker process is running: {#WorkerExe}');
+    if WizardSilent then
+    begin
+      Result := CustomMessage('WorkerRunningAbort');
+      Exit;
+    end;
+    if MsgBox(CustomMessage('WorkerRunningPrompt'), mbConfirmation, MB_RETRYCANCEL) <> IDRETRY then
+    begin
+      Result := CustomMessage('WorkerRunningAbort');
+      Exit;
+    end;
+  end;
+
+  { 2. Nếu app chính đang chạy (nhưng không index) -> thoát êm rồi chờ nhả lock file. }
+  if IsProcessRunning('{#AppExe}') then
+  begin
+    Log('App process is running: {#AppExe} — requesting graceful exit');
+    Signaled := SignalAppQuitEvent();
+    if Signaled or WantsRelaunch() then
+      WaitForProcessExit('{#AppExe}', 6000);
+
+    { Kiểm tra lại worker phòng trường hợp auto-index vừa kịp khởi chạy. }
+    if IsProcessRunning('{#WorkerExe}') then
+    begin
+      Result := CustomMessage('WorkerRunningAbort');
+      Exit;
+    end;
+
+    { Fallback cho bản cũ chưa có Quit Event: thử đóng mềm WM_CLOSE trước. }
+    if IsProcessRunning('{#AppExe}') then
+    begin
+      Log('Trying soft taskkill for {#AppExe}');
+      Exec(ExpandConstant('{sys}\taskkill.exe'), '/IM {#AppExe}', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+      WaitForProcessExit('{#AppExe}', 2000);
+    end;
+
+    { Nếu vẫn còn chạy (ví dụ bản cũ chặn WM_CLOSE để ẩn tray) và chắc chắn không có worker -> đóng cưỡng bức. }
+    if IsProcessRunning('{#AppExe}') then
+    begin
+      if IsProcessRunning('{#WorkerExe}') then
+      begin
+        Result := CustomMessage('WorkerRunningAbort');
+        Exit;
+      end;
+      Log('Force closing idle {#AppExe}');
+      Exec(ExpandConstant('{sys}\taskkill.exe'), '/F /T /IM {#AppExe}', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+      WaitForProcessExit('{#AppExe}', 5000);
+    end;
+
+    if IsProcessRunning('{#AppExe}') then
+    begin
+      Result := FmtMessage(CustomMessage('AppStillRunningAbort'), ['{#AppExe}']);
+      Exit;
+    end;
+    Sleep(250);
+  end;
 end;
 
 procedure CurStepChanged(CurStep: TSetupStep);

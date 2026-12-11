@@ -381,3 +381,55 @@ def test_spawn_index_with_open_stdin_completes(tmp_path):
                 pass
         if proc.poll() is None:
             winutil.terminate_tree(proc)
+
+
+def test_open_in_explorer_smb_unc_paths(monkeypatch):
+    from imagefinder import search_app
+
+    unc_spaces = r"\\192.168.1.10\CATALOG\California Side Table\G848.jpg"
+    unc_long = r"\\?\UNC\192.168.1.10\CATALOG\California Side Table\G848.jpg"
+    unc_comma = r"\\192.168.1.10\CATALOG\Chair, Wood\item,1.jpg"
+
+    monkeypatch.setattr(search_app.os, "name", "nt")
+    monkeypatch.setattr(search_app.os.path, "exists", lambda _p: True)
+
+    # 1. Ưu tiên Win32 SHOpenFolderAndSelectItems với đường dẫn UNC chuẩn hoá
+    shell_calls = []
+    popen_calls = []
+    monkeypatch.setattr(search_app, "_shell_open_and_select_win", lambda p: (shell_calls.append(p) or True))
+    monkeypatch.setattr(search_app.subprocess, "Popen", lambda cmd, **kw: popen_calls.append(cmd))
+
+    msg = search_app.open_in_explorer(unc_long)
+    assert "G848.jpg" in msg
+    assert shell_calls == [unc_spaces]
+    assert popen_calls == []
+
+    # 2. Dự phòng khi SHOpenFolderAndSelectItems trả False: truyền chuỗi thô /select,"<UNC>"
+    monkeypatch.setattr(search_app, "_shell_open_and_select_win", lambda _p: False)
+    msg2 = search_app.open_in_explorer(unc_spaces)
+    assert "G848.jpg" in msg2
+    assert popen_calls == [f'explorer.exe /select,"{unc_spaces}"']
+
+    # 3. Dự phòng khi đường dẫn UNC chứa dấu phẩy: mở thẳng thư mục cha bằng os.startfile
+    startfile_calls = []
+    monkeypatch.setattr(search_app.os, "startfile", lambda p: startfile_calls.append(p), raising=False)
+    msg3 = search_app.open_in_explorer(unc_comma)
+    assert "item,1.jpg" in msg3
+    assert startfile_calls == [r"\\192.168.1.10\CATALOG\Chair, Wood"]
+
+
+def test_static_no_cache_and_results_scroll(tmp_path):
+    cfg = Config(tmp_path / "cfg.ini")
+    cfg.index_directory = str(tmp_path / "idx")
+    app = create_app(cfg=cfg, index_dir=tmp_path / "idx")
+    client = TestClient(app)
+
+    r_html = client.get("/")
+    assert r_html.status_code == 200
+    assert 'class="results-scroll"' in r_html.text
+
+    r_css = client.get("/static/app.css")
+    assert r_css.status_code == 200
+    assert "no-cache" in r_css.headers.get("cache-control", "")
+    assert ".results-scroll" in r_css.text
+    assert "grid-auto-rows: max-content" in r_css.text
