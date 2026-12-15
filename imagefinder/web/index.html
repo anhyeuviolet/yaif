@@ -16,7 +16,7 @@
         <img src="/assets/icon.png" alt="Logo" class="brand-logo" onerror="this.style.display='none'" />
         <div class="brand-text">
           <div class="brand-name">Yet Another Image Finder</div>
-          <div class="brand-ver" id="brand-ver">v3.0.1</div>
+          <div class="brand-ver" id="brand-ver">v3.1.0</div>
         </div>
       </div>
 
@@ -85,12 +85,16 @@
                 <div class="drop-sub">hoặc bấm để chọn ảnh mẫu</div>
               </div>
               <div class="query-canvas-wrap hidden" id="query-canvas-wrap">
-                <canvas id="query-canvas"></canvas>
+                <div class="query-canvas-stage">
+                  <canvas id="query-canvas"></canvas>
+                </div>
                 <div class="canvas-tools">
-                  <span class="canvas-hint" id="canvas-hint">Kéo chuột để khoanh vùng · Click khung để chọn vật thể</span>
+                  <span class="canvas-hint" id="canvas-hint">Kéo để khoanh · Nhấp đúp để phóng to</span>
+                  <span class="crop-dims-badge hidden" id="crop-dims-badge"></span>
                   <div class="canvas-btns">
-                    <button class="btn-ghost btn-xs hidden" id="btn-clear-crop">Bỏ vùng chọn</button>
-                    <button class="btn-ghost btn-xs" id="btn-remove-img">✕ Bỏ ảnh</button>
+                    <button type="button" class="btn-accent btn-xs" id="btn-expand-crop">⤢ Khoanh vùng lớn</button>
+                    <button type="button" class="btn-ghost btn-xs hidden" id="btn-clear-crop">Bỏ vùng chọn</button>
+                    <button type="button" class="btn-ghost btn-xs" id="btn-remove-img">✕ Bỏ ảnh</button>
                   </div>
                 </div>
                 <div class="detected-chips" id="detected-chips"></div>
@@ -268,6 +272,7 @@
                 <button class="btn-secondary btn-sm" id="btn-add-cloud-local">☁ Thư mục Cloud trên máy</button>
                 <button class="btn-ghost btn-sm" id="btn-open-cloud-api">🔗 Cloud API (Nâng cao)</button>
                 <button class="btn-ghost btn-sm" id="btn-open-legacy">📦 Nhập bản cũ…</button>
+                <button class="btn-secondary btn-sm" id="btn-open-merge-lib">⇄ Đồng bộ / Gộp Index…</button>
               </div>
             </div>
 
@@ -315,6 +320,14 @@
                 </label>
               </div>
             </div>
+          </div>
+
+          <div class="card hidden" id="shard-card">
+            <div class="card-head">
+              <h3>3. Phân vùng Shard đa máy trong Index</h3>
+              <span class="muted small">Mỗi nguồn ảnh nằm tách biệt để copy qua lại giữa nhiều máy không đè hỏng nhau.</span>
+            </div>
+            <ul class="root-list" id="shard-list"></ul>
           </div>
         </div>
       </section>
@@ -369,6 +382,10 @@
               <div class="maint-row">
                 <button class="btn-secondary" id="btn-doc-verify">Kiểm tra sâu & sửa</button>
                 <span>Embed lại mẫu ngẫu nhiên để phát hiện index bị lệch nội dung (tốn vài phút).</span>
+              </div>
+              <div class="maint-row">
+                <button class="btn-secondary" id="btn-open-merge-maint">⇄ Đồng bộ / Gộp Index…</button>
+                <span>Gộp 1 chiều hoặc đồng bộ 2 chiều index từ máy khác / USB / NAS (không tính lại AI).</span>
               </div>
               <div class="maint-row">
                 <button class="btn-ghost" id="btn-clear-cache">Dọn cache thumbnail</button>
@@ -517,7 +534,7 @@
               <button class="btn-secondary btn-sm" id="btn-check-update">🔄 Kiểm tra cập nhật</button>
             </div>
             <div class="startup-list">
-              <div class="muted" id="update-settings-status">Phiên bản hiện tại: v3.0.1</div>
+              <div class="muted" id="update-settings-status">Phiên bản hiện tại: v3.1.0</div>
               <label class="checkbox">
                 <input type="checkbox" id="set-auto-update" />
                 <span>Tự động kiểm tra bản phát hành mới từ GitHub (mỗi ngày 1 lần)</span>
@@ -745,6 +762,63 @@
         <button class="btn-danger hidden" id="btn-upd-cancel">Huỷ tải</button>
         <button class="btn-primary hidden" id="btn-upd-download">⬇ Tải &amp; Cài đặt ngay</button>
         <button class="btn-primary hidden" id="btn-upd-install">🚀 Cài đặt &amp; Khởi động lại</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- MODAL: LARGE CROPPER -->
+  <div class="modal-backdrop hidden" id="modal-crop">
+    <div class="modal modal-crop">
+      <div class="modal-head">
+        <h3>Khoanh vùng tìm kiếm chính xác</h3>
+        <button type="button" class="btn-ghost btn-xs modal-close">✕</button>
+      </div>
+      <div class="modal-body">
+        <div class="crop-modal-stage">
+          <canvas id="crop-modal-canvas"></canvas>
+        </div>
+        <div class="crop-modal-bar">
+          <span class="mono-small" id="crop-modal-dims">Toàn bộ ảnh</span>
+          <div class="btn-row">
+            <button type="button" class="btn-secondary btn-xs hidden" id="btn-box-to-crop">✂ Chuyển vật thể thành vùng khoanh</button>
+            <button type="button" class="btn-ghost btn-xs hidden" id="btn-modal-clear-crop">Bỏ vùng chọn</button>
+          </div>
+        </div>
+        <div class="detected-chips" id="crop-modal-chips"></div>
+      </div>
+      <div class="modal-foot">
+        <button type="button" class="btn-ghost modal-close">Đóng</button>
+        <button type="button" class="btn-secondary" id="btn-modal-apply">Áp dụng</button>
+        <button type="button" class="btn-primary" id="btn-modal-search">⌕ Áp dụng &amp; Tìm ngay</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- MODAL: MERGE / SYNC INDEX -->
+  <div class="modal-backdrop hidden" id="modal-merge">
+    <div class="modal">
+      <div class="modal-head">
+        <h3>⇄ Đồng bộ / Gộp Index giữa các máy</h3>
+        <button type="button" class="btn-ghost btn-xs modal-close">✕</button>
+      </div>
+      <div class="modal-body">
+        <p class="muted small">
+          Chọn thư mục <code>index</code> của máy khác (trên USB, ổ mạng hoặc đã copy sang máy). Đường dẫn chung sẽ được gộp tự động và đường dẫn riêng của từng máy được giữ nguyên.
+        </p>
+        <div class="input-with-btn">
+          <input type="text" id="merge-folder" class="input" placeholder="Chọn thư mục index nguồn..." />
+          <button type="button" class="btn-secondary btn-sm" id="btn-merge-pick">Chọn…</button>
+        </div>
+        <pre class="leg-summary hidden" id="merge-preview"></pre>
+        <label class="checkbox">
+          <input type="checkbox" id="merge-two-way" />
+          <span>Đồng bộ 2 chiều (cập nhật ngược lại cho cả thư mục nguồn)</span>
+        </label>
+        <div class="modal-msg" id="merge-msg"></div>
+      </div>
+      <div class="modal-foot">
+        <button type="button" class="btn-ghost modal-close">Đóng</button>
+        <button type="button" class="btn-primary hidden" id="btn-merge-run">⇄ Gộp ngay</button>
       </div>
     </div>
   </div>

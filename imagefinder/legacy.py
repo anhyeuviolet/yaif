@@ -151,7 +151,7 @@ def _index_dir_of(folder: Path, raw: Optional[configparser.ConfigParser]) -> Pat
 
 
 def _looks_like_index(d: Path) -> bool:
-    return any((d / sub).is_dir() for sub, _ in SUBDIRS)
+    return (d / "shards").is_dir() or any((d / sub).is_dir() for sub, _ in SUBDIRS)
 
 
 def _count_lines(p: Path, drives: set) -> int:
@@ -214,6 +214,14 @@ def _dir_size(d: Path) -> int:
                     total += p.stat().st_size
                 except OSError:
                     pass
+    shards_dir = d / "shards"
+    if shards_dir.is_dir():
+        for p in shards_dir.rglob("*"):
+            if p.is_file() and p.suffix in _COPY_SUFFIXES:
+                try:
+                    total += p.stat().st_size
+                except OSError:
+                    pass
     return total
 
 
@@ -245,6 +253,32 @@ def detect(folder) -> LegacyInstall:
         d = index_dir / sub
         if d.is_dir():
             info.stores[sub] = _store_info(d, meta_name, drives)
+    shards_dir = index_dir / "shards"
+    if shards_dir.is_dir() and not info.stores:
+        for sub, _meta_name in SUBDIRS:
+            st = StoreInfo()
+            for sd in shards_dir.iterdir():
+                if not sd.is_dir():
+                    continue
+                smeta = _read_meta(sd / "shard.json")
+                if smeta.get("model") and st.model is None:
+                    st.model = (smeta["model"], smeta.get("pretrained") or "")
+                md = sd / sub
+                if md.is_dir():
+                    for mp in md.glob("seg_*.meta.json"):
+                        mm = _read_meta(mp)
+                        cnt = int(mm.get("count") or 0)
+                        if cnt > 0:
+                            st.vectors_file = True
+                            st.count += cnt
+                bdir = sd / "bindings"
+                if bdir.is_dir():
+                    for bp in bdir.glob("*.json"):
+                        bd = _read_meta(bp)
+                        if bd.get("configured_root"):
+                            drives.add(canonical_drive(bd["configured_root"]))
+            if st.count or st.vectors_file:
+                info.stores[sub] = st
     drives.update(canonical_drive(r) for r in info.image_roots)
     info.drives = condense_drives(drives)
     info.size_bytes = _dir_size(index_dir)
@@ -311,6 +345,11 @@ def _files_to_copy(src: Path) -> List[Path]:
         d = src / sub
         if d.is_dir():
             out += sorted(p for p in d.iterdir() if p.is_file() and p.suffix in _COPY_SUFFIXES)
+    shards_dir = src / "shards"
+    if shards_dir.is_dir():
+        if (src / "version.json").is_file():
+            out.append(src / "version.json")
+        out += sorted(p for p in shards_dir.rglob("*") if p.is_file() and p.suffix in _COPY_SUFFIXES)
     return out
 
 
@@ -369,6 +408,8 @@ def copy_index(src: Path, dst: Path, progress: Optional[Progress] = None,
             for sub, _ in SUBDIRS:
                 if (dst / sub).is_dir():
                     shutil.rmtree(dst / sub)
+            if (dst / "shards").is_dir():
+                shutil.rmtree(dst / "shards")
             for child in tmp.iterdir():
                 os.replace(child, dst / child.name)
             tmp.rmdir()

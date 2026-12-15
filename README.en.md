@@ -7,7 +7,7 @@
 **Semantic, Object-Level & Multilingual Image Search — across Local Drives, SMB/NAS Shares, Synced Cloud Folders, Google Drive & OneDrive.**  
 *Unified Desktop App · 100% Standard Windows User-Mode (Zero-Admin) · Fast, Private & Crash-Safe.*
 
-[![Version](https://img.shields.io/badge/version-3.0.0-f59e0b?style=for-the-badge)](imagefinder/__init__.py)
+[![Version](https://img.shields.io/badge/version-3.1.0-f59e0b?style=for-the-badge)](imagefinder/__init__.py)
 [![Platform](https://img.shields.io/badge/Windows-10%20%2F%2011%20(User--mode)-0284c7?style=for-the-badge&logo=windows)](installer/ImageFinder.iss)
 [![Python](https://img.shields.io/badge/Python-3.11%2B-10b981?style=for-the-badge&logo=python&logoColor=white)](requirements.txt)
 [![AI](https://img.shields.io/badge/CLIP%20%C2%B7%20SigLIP%202%20%C2%B7%20YOLOv8%20%C2%B7%20FAISS-8b5cf6?style=for-the-badge)](imagefinder/models.py)
@@ -23,7 +23,7 @@
 
 > *"Stop memorizing file names — find that wooden armchair, pendant lamp, architectural facade, or tiny detail inside tens of thousands of images in milliseconds."*
 
-**Yet Another Image Finder (v3.0.0)** combines CLIP / SigLIP 2 + YOLO + FAISS semantic and object-level retrieval with a **single unified Desktop Studio App** (FastAPI + WebView2 / Edge App Mode + System Tray). It works out of the box under a standard non-admin Windows account, supports **600-class Open Images V7 object detection** (`yolov8s-oiv7.pt` by default for interior/exterior & 3D asset libraries), interactive query region cropping, persistent disk thumbnail caching, and verified 1-click GitHub Releases self-updates.
+**Yet Another Image Finder (v3.1.0)** combines CLIP / SigLIP 2 + YOLO + FAISS semantic and object-level retrieval with a **single unified Desktop Studio App** (FastAPI + WebView2 / Edge App Mode + System Tray). It works out of the box under a standard non-admin Windows account, supports **600-class Open Images V7 object detection** (`yolov8s-oiv7.pt` by default for interior/exterior & 3D asset libraries), interactive query region cropping, persistent disk thumbnail caching, and verified 1-click GitHub Releases self-updates.
 
 ---
 

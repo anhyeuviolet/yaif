@@ -97,6 +97,16 @@ def read_jsonl(p: Path, keep_invalid: bool = True) -> List[Optional[dict]]:
     ghi dở (không có '\\n') và hỏng -> bỏ."""
     out: List[Optional[dict]] = []
     if not p.exists():
+        # Cầu tương thích v3: đọc gộp từ shards khi caller trỏ tới đường dẫn v2 cũ.
+        if p.parent.name in ("global", "objects"):
+            from .shard_store import is_v3_index, load_merged_v3_mode
+
+            root = p.parent.parent
+            if is_v3_index(root):
+                if p.name == "processed.jsonl" and p.parent.name == "objects":
+                    return list(load_merged_v3_mode(root, "objects", only_online=False)[3])
+                if p.name in ("paths.jsonl", "objects.jsonl"):
+                    return list(load_merged_v3_mode(root, p.parent.name, only_online=False)[1])
         return out
     with open(p, "r", encoding="utf-8", errors="replace", newline="") as f:
         lines = f.read().split("\n")
@@ -255,11 +265,33 @@ class VectorStore:
         return self.dir / "hashes.jsonl"
 
     def exists(self) -> bool:
-        return self.index_path.exists()
+        if self.index_path.exists():
+            return True
+        if self.dir.name in ("global", "objects"):
+            from .shard_store import is_v3_index, shard_dirs
+
+            root = self.dir.parent
+            if is_v3_index(root):
+                for sd in shard_dirs(root):
+                    md = sd / self.dir.name
+                    if md.is_dir() and any(md.glob("seg_*.meta.json")):
+                        return True
+        return False
 
     # ---------------- open ----------------
     def open(self, writable: bool) -> "VectorStore":
         """Nạp index. writable=True: sửa lỗi trên đĩa (chỉ tiến trình indexer)."""
+        if not writable and not self.index_path.exists() and self.dir.name in ("global", "objects"):
+            from .shard_store import is_v3_index, load_merged_v3_mode
+
+            root = self.dir.parent
+            if is_v3_index(root):
+                idx, recs, meta, _ = load_merged_v3_mode(root, self.dir.name, only_online=False)
+                self.index = idx
+                self.records = recs
+                self.meta = meta
+                return self
+
         if writable:
             self.dir.mkdir(parents=True, exist_ok=True)
             self._finish_journal()

@@ -352,21 +352,58 @@ class _Loaded:
 def run_indexing(roots: Sequence[str], out: Path, opts: Options, embedder,
                  detector_factory: Optional[Callable[[], object]] = None,
                  stop: Optional[threading.Event] = None, log: Log = log) -> dict:
-    """Chạy index. embedder cần: preprocess(img)->tensor, embed_tensors(list)->ndarray.
-    detector_factory() -> đối tượng có detect(list_img)->list[list[box]]."""
+    """Chạy index (v3 Sharded + Machine-Segmented). embedder cần: preprocess(img)->tensor,
+    embed_tensors(list)->ndarray. detector_factory() -> đối tượng có detect(list_img)->list[list[box]]."""
     import imagehash
+    import numpy as np
 
-    from .index_store import IndexLock, VectorStore
+    from .index_store import IndexLock
+    from .root_identity import (
+        RootIdentity,
+        canonical_file_id,
+        get_machine_id,
+        inspect_path,
+        join_root_rel,
+        rel_path_key,
+        rel_path_of,
+    )
+    from .shard_store import (
+        MAX_SAMPLE_REL_PATHS,
+        append_shard_samples,
+        canonical_file_id_from_shard,
+        check_v3_models,
+        commit_segment,
+        compact_machine_segments,
+        has_v2_index,
+        is_v3_index,
+        load_shard_mode,
+        match_or_create_shard,
+        migrate_v2_to_v3,
+        read_shard_meta,
+        resolve_shard_root,
+        shard_dirs,
+        touch_version_file,
+        update_shard_meta,
+        update_tombstones,
+    )
 
     stop = stop or threading.Event()
     do_global = opts.mode in ("global", "both")
     do_obj = opts.mode in ("object", "both")
     out = Path(out)
+    mid = get_machine_id()
     stats = {"scanned": 0, "global_added": 0, "objects_added": 0, "images_done": 0,
              "errors": 0, "offline": 0, "stopped": False}
 
     with IndexLock(out):
         emit("PHASE", "scan")
+        if has_v2_index(out) and not is_v3_index(out):
+            migrate_v2_to_v3(out, roots, log)
+
+        err = check_v3_models(out, opts.model, opts.pretrained)
+        if err:
+            raise SystemExit(err)
+
         t0 = time.time()
         scan = scan_images(roots, stop, log, opts.download_cloud)
         stats["scanned"] = len(scan.files)
@@ -375,30 +412,334 @@ def run_indexing(roots: Sequence[str], out: Path, opts: Options, embedder,
             stats["stopped"] = True
             return stats
 
-        gstore = ostore = None
+        ok_root_keys = set(scan.ok_roots)
+
+        # Khớp hoặc tạo shard cho từng root hợp lệ (hoặc root đã có shard sẵn)
+        root_entries: List[Tuple[str, RootIdentity, Path]] = []
+        seen_root_keys: Set[str] = set()
+        for r in roots:
+            r_str = str(r)
+            rk_norm = path_key(strip_label(r_str) if is_cloud(r_str) else norm_path(r_str))
+            if rk_norm in seen_root_keys:
+                continue
+            seen_root_keys.add(rk_norm)
+            rid = inspect_path(r_str)
+            is_ok = rk_norm in ok_root_keys
+            if not is_ok:
+                # Kiểm tra xem có shard nào đã tồn tại sẵn khớp root này không; nếu không thì bỏ qua root lỗi
+                existing_match = None
+                for sd_ex in shard_dirs(out):
+                    sm = read_shard_meta(sd_ex)
+                    if sm.get("canonical_uri") and sm.get("canonical_uri") == rid.canonical_uri:
+                        existing_match = sd_ex
+                        break
+                if existing_match is None and not scan.files:
+                    continue
+                if existing_match is None and not is_cloud(r_str) and not os.path.isdir(rid.resolved_root):
+                    continue
+            sd = match_or_create_shard(
+                out,
+                rid,
+                model=opts.model,
+                pretrained=opts.pretrained,
+                yolo_model=opts.yolo_model,
+                det_conf=opts.det_conf,
+                det_iou=opts.det_iou,
+                det_imgsz=opts.det_imgsz,
+                min_box_ratio=opts.min_box_ratio,
+                machine_id=mid,
+                active=True,
+            )
+            if do_obj:
+                smeta = read_shard_meta(sd)
+                if (
+                    smeta.get("yolo_model") != opts.yolo_model
+                    or float(smeta.get("det_conf") or 0) != float(opts.det_conf)
+                    or int(smeta.get("det_imgsz") or 0) != int(opts.det_imgsz)
+                ):
+                    update_shard_meta(
+                        sd,
+                        yolo_model=opts.yolo_model,
+                        det_conf=opts.det_conf,
+                        det_iou=opts.det_iou,
+                        det_imgsz=opts.det_imgsz,
+                        min_box_ratio=opts.min_box_ratio,
+                    )
+            root_entries.append((r_str, rid, sd))
+
+        touch_version_file(out)
+
+        # Gán mỗi file quét được cho root sở hữu (khớp tiền tố dài nhất)
+        def _find_owner(file_key: str, file_path: str) -> Optional[Tuple[str, RootIdentity, Path]]:
+            if file_key in scan.cloud:
+                best = None
+                best_len = -1
+                for entry in root_entries:
+                    r_str = entry[0]
+                    if not is_cloud(r_str):
+                        continue
+                    base = strip_label(r_str).rstrip("/") + "/"
+                    if file_path.startswith(base) and len(base) > best_len:
+                        best = entry
+                        best_len = len(base)
+                return best
+            best = None
+            best_len = -1
+            for entry in root_entries:
+                r_str = entry[0]
+                if is_cloud(r_str):
+                    continue
+                rk = path_key(norm_path(r_str))
+                if _under(file_key, rk) and len(rk) > best_len:
+                    best = entry
+                    best_len = len(rk)
+            return best
+
+        # shard_dir -> (rid, {rel_key -> (file_key, rel_path, path, mtime, size)})
+        shard_scans: Dict[Path, Tuple[RootIdentity, Dict[str, Tuple[str, str, str, int, int]]]] = {
+            sd: (rid, {}) for _r, rid, sd in root_entries
+        }
+        file_meta_map: Dict[str, Tuple[Path, RootIdentity, str, str]] = {}
+        for fk, (p, mt, sz) in scan.files.items():
+            owner = _find_owner(fk, p)
+            if owner is None:
+                continue
+            _r, rid, sd = owner
+            is_cl = rid.kind == "cloud"
+            rp = rel_path_of(p, rid.resolved_root, is_cl)
+            rk = rel_path_key(rp, is_cl)
+            shard_scans[sd][1][rk] = (fk, rp, p, mt, sz)
+            file_meta_map[fk] = (sd, rid, rp, rk)
+
+        # Dựng bể tái sử dụng vector từ các shard hiện có (phục vụ cha <-> con)
+        reusable_global: Dict[Tuple[str, int, int], Tuple[np.ndarray, str]] = {}
+        reusable_objects: Dict[Tuple[str, int, int], Tuple[int, List[Tuple[np.ndarray, dict]]]] = {}
+        all_sds = shard_dirs(out)
+        if len(all_sds) > 1 or any(sd not in shard_scans for sd in all_sds):
+            for ex_sd in all_sds:
+                ex_smeta = read_shard_meta(ex_sd)
+                if (ex_smeta.get("model"), ex_smeta.get("pretrained")) != (opts.model, opts.pretrained):
+                    continue
+                ex_info = resolve_shard_root(ex_sd, machine_id=mid)
+                ex_cl = ex_info["kind"] == "cloud"
+                ex_root = ex_info["resolved_root"]
+                if do_global:
+                    ex_g = load_shard_mode(ex_sd, "global", is_cloud_shard=ex_cl, shard_root=ex_root)
+                    if ex_g.records and ex_g.vectors is not None:
+                        for idx_r, rec in enumerate(ex_g.records):
+                            mt = int(rec.get("mtime") or 0)
+                            sz = int(rec.get("size") or 0)
+                            if mt <= 0 and sz <= 0:
+                                continue
+                            rp_ex = rec.get("rel_path") or (rel_path_of(rec["path"], ex_root, ex_cl) if ex_root else rec.get("path", ""))
+                            cfid = canonical_file_id_from_shard(ex_smeta, rp_ex, rec.get("path", ""))
+                            reusable_global.setdefault((cfid, mt, sz), (ex_g.vectors[idx_r], str(rec.get("phash") or "")))
+                if do_obj:
+                    same_yolo = (
+                        (not ex_smeta.get("yolo_model") or ex_smeta.get("yolo_model") == opts.yolo_model)
+                        and float(ex_smeta.get("det_conf") or opts.det_conf) == float(opts.det_conf)
+                        and int(ex_smeta.get("det_imgsz") or opts.det_imgsz) == int(opts.det_imgsz)
+                        and float(ex_smeta.get("min_box_ratio") or opts.min_box_ratio) == float(opts.min_box_ratio)
+                    )
+                    if same_yolo:
+                        ex_o = load_shard_mode(ex_sd, "objects", is_cloud_shard=ex_cl, shard_root=ex_root)
+                        grouped_boxes: Dict[str, List[Tuple[np.ndarray, dict]]] = {}
+                        if ex_o.records and ex_o.vectors is not None:
+                            for idx_r, rec in enumerate(ex_o.records):
+                                rp_ex = rec.get("rel_path") or (rel_path_of(rec["path"], ex_root, ex_cl) if ex_root else rec.get("path", ""))
+                                rpk = rel_path_key(rp_ex, ex_cl)
+                                grouped_boxes.setdefault(rpk, []).append((ex_o.vectors[idx_r], rec))
+                        for pr in ex_o.proc_records:
+                            mt = int(pr.get("mtime") or 0)
+                            sz = int(pr.get("size") or 0)
+                            if mt <= 0 and sz <= 0:
+                                continue
+                            rp_ex = pr.get("rel_path") or (rel_path_of(pr["path"], ex_root, ex_cl) if ex_root else pr.get("path", ""))
+                            rpk = rel_path_key(rp_ex, ex_cl)
+                            cfid = canonical_file_id_from_shard(ex_smeta, rp_ex, pr.get("path", ""))
+                            reusable_objects.setdefault((cfid, mt, sz), (int(pr.get("n") or 0), grouped_boxes.get(rpk, [])))
+
+        # Lập kế hoạch cho từng shard đang sở hữu
         todo_g: Set[str] = set()
         todo_o: Set[str] = set()
+        existing_g_total = 0
+        existing_o_total = 0
+
+        pending_g_vecs: Dict[Path, List[np.ndarray]] = {}
+        pending_g_recs: Dict[Path, List[dict]] = {}
+        pending_o_vecs: Dict[Path, List[np.ndarray]] = {}
+        pending_o_recs: Dict[Path, List[dict]] = {}
+        pending_proc: Dict[Path, List[dict]] = {}
+
+        for sd, (rid, owned_files) in shard_scans.items():
+            is_cl = rid.kind == "cloud"
+            rroot = rid.resolved_root
+            if do_global:
+                g_loaded = load_shard_mode(sd, "global", cleanup_superseded=True, is_cloud_shard=is_cl, shard_root=rroot)
+                existing_g_total += len(g_loaded.records)
+                tomb_g: Dict[str, int] = {}
+                done_g: Set[str] = set()
+                revived_g: List[str] = []
+                for rec in g_loaded.records:
+                    rp_rec = rec.get("rel_path") or (rel_path_of(rec["path"], rroot, is_cl) if rroot else rec.get("path", ""))
+                    rk = rel_path_key(rp_rec, is_cl)
+                    info_tuple = owned_files.get(rk)
+                    if info_tuple is not None:
+                        fk, _rp, p, mt, sz = info_tuple
+                        if _stale(rec, (p, mt, sz)):
+                            todo_g.add(fk)
+                        else:
+                            done_g.add(rk)
+                            if rk in g_loaded.tombstones:
+                                revived_g.append(rk)
+                    else:
+                        joined = join_root_rel(rroot, rp_rec, is_cl) if (rroot and rec.get("rel_path")) else str(rec.get("path") or "")
+                        if opts.prune and joined and scan.prunable(joined):
+                            tomb_g[rk] = max(int(rec.get("mtime") or 0), 0)
+                for rk, (fk, rp, p, mt, sz) in owned_files.items():
+                    if rk not in done_g:
+                        if rk in g_loaded.tombstones:
+                            revived_g.append(rk)
+                        cfid = canonical_file_id(p, rid, rp)
+                        reused = reusable_global.get((cfid, mt, sz))
+                        if reused is not None:
+                            vec, ph = reused
+                            extra_d: dict = {}
+                            cf_obj = scan.cloud.get(fk)
+                            if cf_obj is not None:
+                                if cf_obj.web_url:
+                                    extra_d["url"] = cf_obj.web_url
+                                if cf_obj.parent_url:
+                                    extra_d["purl"] = cf_obj.parent_url
+                            pending_g_vecs.setdefault(sd, []).append(vec[None, :])
+                            pending_g_recs.setdefault(sd, []).append({
+                                "rel_path": rp,
+                                "path": p,
+                                "drive": canonical_drive(p),
+                                "phash": ph,
+                                "mtime": mt,
+                                "size": sz,
+                                **extra_d,
+                            })
+                        else:
+                            todo_g.add(fk)
+                if tomb_g or revived_g:
+                    update_tombstones(sd / "global", mid, tomb_g, revived=revived_g)
+                if tomb_g:
+                    log(f"Global ({sd.name}): gỡ {len(tomb_g)} ảnh đã xoá")
+
+            if do_obj:
+                o_loaded = load_shard_mode(sd, "objects", cleanup_superseded=True, is_cloud_shard=is_cl, shard_root=rroot)
+                existing_o_total += len(o_loaded.records)
+                tomb_o: Dict[str, int] = {}
+                done_o: Set[str] = set()
+                revived_o: List[str] = []
+                latest_o_rec: Dict[str, dict] = {}
+                for pr in o_loaded.proc_records:
+                    rp_rec = pr.get("rel_path") or (rel_path_of(pr["path"], rroot, is_cl) if rroot else pr.get("path", ""))
+                    latest_o_rec[rel_path_key(rp_rec, is_cl)] = pr
+                for rec in o_loaded.records:
+                    rp_rec = rec.get("rel_path") or (rel_path_of(rec["path"], rroot, is_cl) if rroot else rec.get("path", ""))
+                    latest_o_rec.setdefault(rel_path_key(rp_rec, is_cl), rec)
+                for rk, rec in latest_o_rec.items():
+                    rp_rec = rec.get("rel_path") or (rel_path_of(rec["path"], rroot, is_cl) if rroot else rec.get("path", ""))
+                    info_tuple = owned_files.get(rk)
+                    if info_tuple is not None:
+                        fk, _rp, p, mt, sz = info_tuple
+                        if _stale(rec, (p, mt, sz)):
+                            todo_o.add(fk)
+                        else:
+                            done_o.add(rk)
+                            if rk in o_loaded.tombstones:
+                                revived_o.append(rk)
+                    else:
+                        joined = join_root_rel(rroot, rp_rec, is_cl) if (rroot and rec.get("rel_path")) else str(rec.get("path") or "")
+                        if opts.prune and joined and scan.prunable(joined):
+                            tomb_o[rk] = max(int(rec.get("mtime") or 0), 0)
+                for rk, (fk, rp, p, mt, sz) in owned_files.items():
+                    if rk not in done_o:
+                        if rk in o_loaded.tombstones:
+                            revived_o.append(rk)
+                        cfid = canonical_file_id(p, rid, rp)
+                        reused_o = reusable_objects.get((cfid, mt, sz))
+                        if reused_o is not None:
+                            proc_n, box_pairs = reused_o
+                            cf_obj = scan.cloud.get(fk)
+                            extra_d = {}
+                            if cf_obj is not None:
+                                if cf_obj.web_url:
+                                    extra_d["url"] = cf_obj.web_url
+                                if cf_obj.parent_url:
+                                    extra_d["purl"] = cf_obj.parent_url
+                            for b_vec, b_rec in box_pairs:
+                                new_b = dict(b_rec)
+                                new_b["rel_path"] = rp
+                                new_b["path"] = p
+                                new_b["drive"] = canonical_drive(p)
+                                if not is_cl:
+                                    new_b.pop("ref", None)
+                                    new_b.pop("url", None)
+                                    new_b.pop("purl", None)
+                                else:
+                                    new_b.update(extra_d)
+                                pending_o_vecs.setdefault(sd, []).append(b_vec[None, :])
+                                pending_o_recs.setdefault(sd, []).append(new_b)
+                            pending_proc.setdefault(sd, []).append({
+                                "rel_path": rp,
+                                "path": p,
+                                "mtime": mt,
+                                "size": sz,
+                                "n": len(box_pairs) if box_pairs else proc_n,
+                            })
+                        else:
+                            todo_o.add(fk)
+                if tomb_o or revived_o:
+                    update_tombstones(sd / "objects", mid, tomb_o, revived=revived_o)
+                if tomb_o:
+                    log(f"Object ({sd.name}): gỡ {len(tomb_o)} ảnh đã xoá")
+
         if do_global:
-            gstore = VectorStore(out / "global", "paths.jsonl", "global", log).open(writable=True)
-            err = gstore.check_model(opts.model, opts.pretrained)
-            if err:
-                raise SystemExit(err)
-            gstore.set_model(opts.model, opts.pretrained)
-            gstore.ensure_rewritten()
-            todo_g = plan_global(gstore, scan, opts.prune, log)
-            log(f"Global: đã có {gstore.count}, cần index {len(todo_g)}")
+            log(f"Global: đã có {existing_g_total}, cần index {len(todo_g)}")
         if do_obj:
-            ostore = VectorStore(out / "objects", "objects.jsonl", "objects", log).open(writable=True)
-            err = ostore.check_model(opts.model, opts.pretrained)
-            if err:
-                raise SystemExit(err)
-            ostore.set_model(opts.model, opts.pretrained)
-            ostore.meta.update({"det_conf": opts.det_conf, "det_iou": opts.det_iou,
-                                "det_imgsz": opts.det_imgsz, "min_box_ratio": opts.min_box_ratio,
-                                "yolo_model": opts.yolo_model})
-            ostore.ensure_rewritten()
-            todo_o = plan_objects(ostore, scan, opts.prune, log)
-            log(f"Object: đã có {ostore.count} vật thể, cần quét {len(todo_o)} ảnh")
+            log(f"Object: đã có {existing_o_total} vật thể, cần quét {len(todo_o)} ảnh")
+
+        def _commit_shards() -> None:
+            nonlocal last_commit
+            touched = False
+            for sd_c in set(pending_g_recs) | set(pending_o_recs) | set(pending_proc):
+                g_recs = pending_g_recs.pop(sd_c, [])
+                g_vecs = pending_g_vecs.pop(sd_c, [])
+                if g_recs:
+                    g_arr = np.concatenate(g_vecs, axis=0)
+                    commit_segment(sd_c / "global", "global", mid, g_arr, g_recs)
+                    stats["global_added"] += len(g_recs)
+                    append_shard_samples(sd_c, [r.get("rel_path", "") for r in g_recs[:MAX_SAMPLE_REL_PATHS]])
+                    smeta_c = read_shard_meta(sd_c)
+                    if not smeta_c.get("dim"):
+                        update_shard_meta(sd_c, dim=int(g_arr.shape[1]))
+                    touched = True
+
+                o_recs = pending_o_recs.pop(sd_c, [])
+                o_vecs = pending_o_vecs.pop(sd_c, [])
+                p_recs = pending_proc.pop(sd_c, [])
+                if o_recs or p_recs:
+                    o_arr = np.concatenate(o_vecs, axis=0) if o_vecs else None
+                    commit_segment(sd_c / "objects", "objects", mid, o_arr, o_recs, proc_recs=p_recs)
+                    stats["objects_added"] += len(o_recs)
+                    if o_recs:
+                        append_shard_samples(sd_c, [r.get("rel_path", "") for r in o_recs[:MAX_SAMPLE_REL_PATHS]])
+                    smeta_c = read_shard_meta(sd_c)
+                    if o_arr is not None and not smeta_c.get("dim"):
+                        update_shard_meta(sd_c, dim=int(o_arr.shape[1]))
+                    touched = True
+            last_commit = time.time()
+            if touched:
+                touch_version_file(out)
+                emit("COMMIT", stats["global_added"], stats["objects_added"])
+
+        last_commit = time.time()
+        if pending_g_recs or pending_o_recs or pending_proc:
+            _commit_shards()
 
         todo = [k for k in scan.files if k in todo_g or k in todo_o]
         total = len(todo)
@@ -471,29 +812,25 @@ def run_indexing(roots: Sequence[str], out: Path, opts: Options, embedder,
         emit("PHASE", "index")
         t_start = time.time()
         last_commit = time.time()
-        processed_buf: List[dict] = []
         crop_tensors: List = []
         crop_recs: List[dict] = []
+        crop_shards: List[Path] = []
         done = 0
 
         def flush_crops(force: bool = False) -> None:
-            nonlocal crop_tensors, crop_recs
+            nonlocal crop_tensors, crop_recs, crop_shards
             while crop_tensors and (force or len(crop_tensors) >= bs):
-                t, r = crop_tensors[:bs], crop_recs[:bs]
-                crop_tensors, crop_recs = crop_tensors[bs:], crop_recs[bs:]
-                ostore.add(embedder.embed_tensors(t), r)
+                t, r, s = crop_tensors[:bs], crop_recs[:bs], crop_shards[:bs]
+                crop_tensors, crop_recs, crop_shards = crop_tensors[bs:], crop_recs[bs:], crop_shards[bs:]
+                vecs = embedder.embed_tensors(t)
+                for idx_c, sd_c in enumerate(s):
+                    pending_o_vecs.setdefault(sd_c, []).append(vecs[idx_c:idx_c + 1])
+                    pending_o_recs.setdefault(sd_c, []).append(r[idx_c])
 
         def commit(final: bool = False) -> None:
-            nonlocal last_commit, processed_buf
-            if gstore is not None and gstore.pending:
-                stats["global_added"] += gstore.commit()
-            if ostore is not None:
+            if do_obj:
                 flush_crops(force=True)
-                extra = {"processed.jsonl": processed_buf} if processed_buf else None
-                stats["objects_added"] += ostore.commit(extra_append=extra)
-                processed_buf = []
-            last_commit = time.time()
-            emit("COMMIT", stats["global_added"], stats["objects_added"])
+            _commit_shards()
 
         batches = [todo[i:i + bs] for i in range(0, total, bs)]
         with ThreadPoolExecutor(max_workers=n_workers, thread_name_prefix="imgload") as pool:
@@ -514,11 +851,24 @@ def run_indexing(roots: Sequence[str], out: Path, opts: Options, embedder,
 
                 # ---- global ----
                 g_items = [it for it in ok if it.tensor is not None]
-                if g_items and gstore is not None:
+                if g_items and do_global:
                     vecs = embedder.embed_tensors([it.tensor for it in g_items])
-                    gstore.add(vecs, [{"path": it.path, "drive": canonical_drive(it.path),
-                                       "phash": it.phash, "mtime": it.mtime, "size": it.size, **it.extra}
-                                      for it in g_items])
+                    for idx_g, it in enumerate(g_items):
+                        fk = path_key(it.path)
+                        finfo = file_meta_map.get(fk)
+                        if finfo is None:
+                            continue
+                        sd_g, _rid_g, rp_g, _rk_g = finfo
+                        pending_g_vecs.setdefault(sd_g, []).append(vecs[idx_g:idx_g + 1])
+                        pending_g_recs.setdefault(sd_g, []).append({
+                            "rel_path": rp_g,
+                            "path": it.path,
+                            "drive": canonical_drive(it.path),
+                            "phash": it.phash,
+                            "mtime": it.mtime,
+                            "size": it.size,
+                            **it.extra,
+                        })
 
                 # ---- objects ----
                 o_items = [it for it in ok if path_key(it.path) in todo_o]
@@ -534,8 +884,22 @@ def run_indexing(roots: Sequence[str], out: Path, opts: Options, embedder,
                     for it, boxes in zip(sub, dets):
                         if boxes is None:
                             continue
-                        n = _add_crops(it, boxes, opts.min_box_ratio, prep, crop_tensors, crop_recs)
-                        processed_buf.append({"path": it.path, "mtime": it.mtime, "size": it.size, "n": n})
+                        fk = path_key(it.path)
+                        finfo = file_meta_map.get(fk)
+                        if finfo is None:
+                            continue
+                        sd_o, _rid_o, rp_o, _rk_o = finfo
+                        n = _add_crops(
+                            it, boxes, opts.min_box_ratio, prep,
+                            crop_tensors, crop_recs, crop_shards, sd_o, rp_o,
+                        )
+                        pending_proc.setdefault(sd_o, []).append({
+                            "rel_path": rp_o,
+                            "path": it.path,
+                            "mtime": it.mtime,
+                            "size": it.size,
+                            "n": n,
+                        })
                     flush_crops()
 
                 for it in items:
@@ -547,8 +911,12 @@ def run_indexing(roots: Sequence[str], out: Path, opts: Options, embedder,
                 eta = int((total - done) / rate) if rate > 0 else -1
                 emit("PROGRESS", done, total, f"{rate:.1f}", eta)
 
-                pend = ((gstore.pending if gstore else 0) + (ostore.pending if ostore else 0)
-                        + len(processed_buf))
+                pend = (
+                    sum(len(v) for v in pending_g_recs.values())
+                    + sum(len(v) for v in pending_o_recs.values())
+                    + sum(len(v) for v in pending_proc.values())
+                    + len(crop_recs)
+                )
                 if (pend >= opts.commit_every
                         or (time.time() - last_commit >= opts.commit_seconds and pend >= 64)
                         or (n_offline and pend)):
@@ -560,6 +928,13 @@ def run_indexing(roots: Sequence[str], out: Path, opts: Options, embedder,
                 f.cancel()
 
         commit(final=True)
+        for sd_c, (rid_c, _) in shard_scans.items():
+            is_cl_c = rid_c.kind == "cloud"
+            if do_global:
+                compact_machine_segments(sd_c, "global", mid, is_cloud_shard=is_cl_c, shard_root=rid_c.resolved_root)
+            if do_obj:
+                compact_machine_segments(sd_c, "objects", mid, is_cloud_shard=is_cl_c, shard_root=rid_c.resolved_root)
+
         stats["stopped"] = stop.is_set()
         log(f"Xong: +{stats['global_added']} ảnh (global), +{stats['objects_added']} vật thể, "
             f"{stats['errors']} lỗi, {time.time() - t_start:.0f}s")
@@ -692,7 +1067,9 @@ class _CloudGuard:
             raise _ShareOffline(acct) from e
 
 
-def _add_crops(it: _Loaded, boxes, min_ratio: float, prep, out_t: list, out_r: list) -> int:
+def _add_crops(it: _Loaded, boxes, min_ratio: float, prep, out_t: list, out_r: list,
+               out_s: Optional[list] = None, shard_dir: Optional[Path] = None,
+               rel_path: str = "") -> int:
     img = it.img
     n = 0
     w, h = img.size
@@ -716,11 +1093,15 @@ def _add_crops(it: _Loaded, boxes, min_ratio: float, prep, out_t: list, out_r: l
             "label": label, "conf": round(conf, 3),
             "drive": canonical_drive(it.path), "mtime": it.mtime, "size": it.size,
         }
+        if rel_path:
+            rec["rel_path"] = rel_path
         if it.cloud:
             # Ảnh trên mây: box theo toạ độ thumbnail kích thước "ref".
             rec["ref"] = [int(ow), int(oh)]
         rec.update(it.extra)
         out_r.append(rec)
+        if out_s is not None:
+            out_s.append(shard_dir)
         n += 1
     return n
 

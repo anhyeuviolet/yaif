@@ -26,6 +26,8 @@ hiddenimports = [
     "imagefinder.server",
     "imagefinder.updater",
     "imagefinder.legacy",
+    "imagefinder.root_identity",
+    "imagefinder.shard_store",
     "imagefinder.netdrive",
     "imagefinder.clouddrives",
     "imagefinder.thumbs",

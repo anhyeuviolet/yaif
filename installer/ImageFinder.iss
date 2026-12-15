@@ -254,14 +254,16 @@ begin
   Result := RegKeyExists(HKEY_CURRENT_USER, 'Software\Microsoft\Windows\CurrentVersion\Uninstall\{8C1E7B0E-5B7A-4B8E-9F2C-7E1B3D2A9F10}_is1')
     or FileExists(DataDir + '\imagefinder_config.ini')
     or DirExists(DataDir + '\index\global')
-    or DirExists(DataDir + '\index\objects');
+    or DirExists(DataDir + '\index\objects')
+    or DirExists(DataDir + '\index\shards');
 end;
 
 function LegacyLooksValid(Dir: String): Boolean;
 begin
   Dir := AddBackslash(Dir);
   Result := FileExists(Dir + 'imagefinder_config.ini') or DirExists(Dir + 'index\global')
-    or DirExists(Dir + 'index\objects') or DirExists(Dir + 'global');
+    or DirExists(Dir + 'index\objects') or DirExists(Dir + 'global')
+    or DirExists(Dir + 'index\shards') or DirExists(Dir + 'shards');
 end;
 
 { Thư mục bản cũ: tham số /LEGACYDIR= (cài im lặng) hoặc lựa chọn trên trang. }

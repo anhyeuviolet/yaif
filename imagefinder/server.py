@@ -44,9 +44,20 @@ def _fmt_eta(sec: int) -> str:
 
 
 def _index_mentions_drive(index_root: Path, letter: str) -> bool:
-    pat = re.compile(rb'"(?:drive|path)":\s*"' + re.escape(letter.encode("ascii")), re.IGNORECASE)
+    pat = re.compile(rb'"(?:drive|path|configured_root|resolved_root|drive_letter)":\s*"' + re.escape(letter.encode("ascii")), re.IGNORECASE)
+    candidates: List[Path] = []
     for sub, name in (("global", "paths.jsonl"), ("objects", "objects.jsonl")):
-        p = index_root / sub / name
+        candidates.append(index_root / sub / name)
+    shards_dir = index_root / "shards"
+    if shards_dir.is_dir():
+        for sd in shards_dir.iterdir():
+            if not sd.is_dir():
+                continue
+            candidates.extend((sd / "bindings").glob("*.json"))
+            for sub in ("global", "objects"):
+                if (sd / sub).is_dir():
+                    candidates.extend((sd / sub).glob("seg_*.jsonl"))
+    for p in candidates:
         try:
             with open(p, "rb") as f:
                 tail = b""
@@ -329,7 +340,7 @@ class JobState:
             self.bus.log("✔ Index nhất quán." if rc == 0 else "⚠ Index có vấn đề — hãy chạy Sửa index.")
         else:
             self.bus.log("✔ Bảo trì xong." if rc == 0 else f"✖ Bảo trì lỗi (mã {rc}).")
-        if action in ("repair", "remap", "verify"):
+        if action in ("repair", "remap", "verify", "migrate"):
             self.on_index_updated()
         self.bus.publish("doctor_status", snap)
         self.bus.publish("state_changed", {})
@@ -1050,7 +1061,7 @@ def create_app(cfg: Optional[Config] = None, index_dir: Optional[Path] = None,
 
     @app.post("/api/doctor/{action}")
     def run_doctor(action: str, body: Optional[dict] = None):
-        if action not in ("check", "repair", "verify", "remap"):
+        if action not in ("check", "repair", "verify", "remap", "migrate"):
             raise HTTPException(400, f"Hành động không hợp lệ: {action}")
         idx = Path(state.cfg.index_directory)
         if not idx.exists():
@@ -1069,6 +1080,101 @@ def create_app(cfg: Optional[Config] = None, index_dir: Optional[Path] = None,
             extra += ["--from", old_p, "--to", new_p]
         state.jobs.start_doctor(action, idx, extra)
         return {"ok": True}
+
+    @app.post("/api/shards/bind")
+    def bind_shard(body: dict):
+        from .index_store import IndexLock
+        from .root_identity import get_machine_id, inspect_path
+        from .shard_store import write_binding
+
+        shard_id = (body.get("shard_id") or "").strip()
+        local_root = (body.get("local_root") or "").strip()
+        add_to_roots = bool(body.get("add_to_roots", True))
+        if not shard_id or "/" in shard_id or "\\" in shard_id or ".." in shard_id:
+            raise HTTPException(400, "shard_id không hợp lệ.")
+        if not local_root:
+            raise HTTPException(400, "Thiếu đường dẫn thư mục trên máy này.")
+
+        idx_dir = Path(state.cfg.index_directory)
+        sd = idx_dir / "shards" / shard_id
+        if not (sd / "shard.json").is_file():
+            raise HTTPException(404, f"Không tìm thấy shard {shard_id}.")
+
+        rid = inspect_path(local_root)
+        if rid.kind != "cloud" and not os.path.isdir(rid.resolved_root):
+            raise HTTPException(400, f"Không truy cập được thư mục: {rid.resolved_root}")
+
+        mid = get_machine_id()
+        with IndexLock(idx_dir):
+            write_binding(sd, mid, rid, active=True)
+
+        if add_to_roots:
+            cand = rid.configured_root
+            if not any(same_root(r, cand) for r in state.cfg.image_roots):
+                state.cfg.image_roots = state.cfg.image_roots + [cand]
+                state.cfg.add_recent_scan_path(cand)
+                state.cfg.save()
+
+        state.reload_engine()
+        state.bus.log(f"🔗 Đã gắn shard {shard_id} → {rid.resolved_root}")
+        state.bus.publish("state_changed", {})
+        return {"ok": True, "shard_id": shard_id, "resolved_root": rid.resolved_root}
+
+    @app.delete("/api/shards/{shard_id}")
+    def delete_shard(shard_id: str):
+        import shutil
+        from .index_store import IndexLock
+
+        if not shard_id or "/" in shard_id or "\\" in shard_id or ".." in shard_id:
+            raise HTTPException(400, "shard_id không hợp lệ.")
+        idx_dir = Path(state.cfg.index_directory)
+        sd = idx_dir / "shards" / shard_id
+        if not sd.is_dir():
+            raise HTTPException(404, f"Không tìm thấy shard {shard_id}.")
+        with IndexLock(idx_dir):
+            shutil.rmtree(sd)
+        state.reload_engine()
+        state.bus.log(f"🗑 Đã xoá shard {shard_id}")
+        state.bus.publish("state_changed", {})
+        return {"ok": True, "shard_id": shard_id}
+
+    @app.post("/api/index/merge/preview")
+    async def merge_preview(body: dict):
+        from . import doctor
+
+        other_dir = (body.get("other_dir") or "").strip()
+        if not other_dir:
+            raise HTTPException(400, "Thiếu đường dẫn thư mục index cần gộp.")
+        idx_dir = Path(state.cfg.index_directory)
+        try:
+            return await asyncio.get_running_loop().run_in_executor(
+                None, lambda: doctor.preview_merge(idx_dir, Path(other_dir))
+            )
+        except (ValueError, OSError) as e:
+            raise HTTPException(400, str(e))
+
+    @app.post("/api/index/merge/run")
+    async def merge_run(body: dict):
+        from . import doctor
+
+        other_dir = (body.get("other_dir") or "").strip()
+        two_way = bool(body.get("two_way", False))
+        if not other_dir:
+            raise HTTPException(400, "Thiếu đường dẫn thư mục index cần gộp.")
+        idx_dir = Path(state.cfg.index_directory)
+        try:
+            res = await asyncio.get_running_loop().run_in_executor(
+                None, lambda: doctor.merge(idx_dir, Path(other_dir), two_way=two_way)
+            )
+        except (ValueError, OSError) as e:
+            raise HTTPException(400, str(e))
+        state.reload_engine()
+        state.bus.log(
+            f"⇄ Đã gộp index từ {other_dir}: +{res['segments_copied_in']} segment"
+            + (f", chiều ngược +{res['segments_copied_out']} segment" if two_way else "")
+        )
+        state.bus.publish("state_changed", {})
+        return {"ok": True, **res}
 
     @app.post("/api/legacy/detect")
     def legacy_detect(body: dict):

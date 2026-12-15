@@ -10,6 +10,8 @@
     queryImageUrl: null,
     queryImgObj: null,
     queryPath: "",
+    detWidth: 0,
+    detHeight: 0,
     detectedBoxes: [],
     selectedBoxIndex: null,
     cropNorm: null,
@@ -147,8 +149,9 @@
     }
     if (prevLbl) lblSel.value = prevLbl;
 
-    // Library roots
+    // Library roots & Shards
     renderRoots(cfg.root_items || (cfg.image_roots || []).map((r) => ({ raw: r, display: r, kind: "local" })));
+    renderShards(eng.shards || []);
     $("#lib-index-dir").value = cfg.index_directory || "";
     $("#lib-scan-mode").value = cfg.scan_mode || "both";
 
@@ -293,6 +296,74 @@
     }
     if (state.quickSources === null) loadQuickSources();
     else renderQuickSources(rootItems);
+  }
+
+  function renderShards(shards) {
+    const card = $("#shard-card");
+    const ul = $("#shard-list");
+    if (!card || !ul) return;
+    if (!shards || !shards.length) {
+      card.classList.add("hidden");
+      ul.innerHTML = "";
+      return;
+    }
+    card.classList.remove("hidden");
+    ul.innerHTML = "";
+    for (const s of shards) {
+      const li = document.createElement("li");
+      li.className = "root-item";
+      const isLocalActive = Boolean(s.active_binding && !s.foreign_offline);
+      const badgeCls = isLocalActive ? "local" : "foreign";
+      const badgeTxt = isLocalActive ? "✔ Máy này" : (s.foreign_offline ? "🔒 Từ máy khác · Đang bảo toàn" : "🌐 Khác");
+      const info = document.createElement("div");
+      info.className = "root-info";
+      info.innerHTML = `<span class="shard-badge ${badgeCls}">${badgeTxt}</span><div><div class="root-path"></div><div class="shard-meta"></div></div>`;
+      info.querySelector(".root-path").textContent = s.display_label || s.resolved_root || s.shard_id;
+      info.querySelector(".shard-meta").textContent = `${s.global_count || 0} toàn ảnh · ${s.objects_count || 0} vật thể · ${(s.machines || []).length} máy (${s.shard_id})`;
+      const acts = document.createElement("div");
+      acts.className = "shard-actions";
+
+      const btnBind = document.createElement("button");
+      btnBind.type = "button";
+      btnBind.className = "btn-secondary btn-xs";
+      btnBind.textContent = "🔗 Gắn thư mục…";
+      btnBind.addEventListener("click", async () => {
+        const picked = await api("/api/dialog/folder", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ title: `Gắn thư mục cho ${s.shard_id}` }),
+        });
+        if (!picked.path) return;
+        try {
+          const r = await api("/api/shards/bind", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ shard_id: s.shard_id, local_root: picked.path, add_to_roots: true }),
+          });
+          toast(`Đã gắn shard → ${r.resolved_root}`);
+          await loadState();
+        } catch (err) { toast(err.message, "err"); }
+      });
+
+      const btnDel = document.createElement("button");
+      btnDel.type = "button";
+      btnDel.className = "btn-ghost btn-xs";
+      btnDel.textContent = "Xoá shard";
+      btnDel.addEventListener("click", async () => {
+        if (!confirm(`Xoá vĩnh viễn shard "${s.display_label || s.shard_id}" khỏi index?`)) return;
+        try {
+          await api(`/api/shards/${encodeURIComponent(s.shard_id)}`, { method: "DELETE" });
+          toast(`Đã xoá shard ${s.shard_id}`);
+          await loadState();
+        } catch (err) { toast(err.message, "err"); }
+      });
+
+      acts.appendChild(btnBind);
+      acts.appendChild(btnDel);
+      li.appendChild(info);
+      li.appendChild(acts);
+      ul.appendChild(li);
+    }
   }
 
   function renderModels(presets, cfg, eng) {
@@ -443,63 +514,139 @@
     };
   }
 
-  // ---------------- Query Image Canvas & Crop ----------------
+  // ---------------- Query Image Canvas & Large Cropper ----------------
   const canvas = $("#query-canvas");
-  const ctx = canvas.getContext("2d");
-  let dragging = false;
-  let dragStart = null;
-  let dragEnd = null;
+  const modalCanvas = $("#crop-modal-canvas");
 
-  function drawQueryCanvas() {
-    const im = state.queryImgObj;
-    if (!im) return;
-    const w = im.naturalWidth || im.width;
-    const h = im.naturalHeight || im.height;
-    canvas.width = w;
-    canvas.height = h;
-    ctx.clearRect(0, 0, w, h);
-    ctx.drawImage(im, 0, 0, w, h);
-
-    state.detectedBoxes.forEach((b, idx) => {
-      const [x1, y1, x2, y2] = b.box;
-      const isSel = !state.cropNorm && state.selectedBoxIndex === idx;
-      ctx.save();
-      ctx.strokeStyle = isSel ? "#f59e0b" : "rgba(56, 189, 248, 0.75)";
-      ctx.lineWidth = Math.max(2, Math.round(w / 240));
-      if (!isSel) ctx.setLineDash([6, 4]);
-      ctx.strokeRect(x1, y1, x2 - x1, y2 - y1);
-      ctx.fillStyle = isSel ? "#f59e0b" : "rgba(56, 189, 248, 0.9)";
-      ctx.font = `bold ${Math.max(12, Math.round(w / 32))}px sans-serif`;
-      const tag = `${b.label} ${Math.round(b.conf * 100)}%`;
-      const tw = ctx.measureText(tag).width + 8;
-      const th = Math.max(18, Math.round(w / 24));
-      ctx.fillRect(x1, Math.max(0, y1 - th), tw, th);
-      ctx.fillStyle = "#0b0e13";
-      ctx.fillText(tag, x1 + 4, Math.max(th - 4, y1 - 4));
-      ctx.restore();
-    });
-
-    const rect = dragging && dragStart && dragEnd
-      ? [Math.min(dragStart.x, dragEnd.x), Math.min(dragStart.y, dragEnd.y),
-         Math.max(dragStart.x, dragEnd.x), Math.max(dragStart.y, dragEnd.y)]
-      : (state.cropNorm ? [state.cropNorm[0] * w, state.cropNorm[1] * h, state.cropNorm[2] * w, state.cropNorm[3] * h] : null);
-    if (rect && rect[2] - rect[0] > 4 && rect[3] - rect[1] > 4) {
-      ctx.save();
-      ctx.fillStyle = "rgba(0,0,0,0.45)";
-      ctx.fillRect(0, 0, w, h);
-      ctx.clearRect(rect[0], rect[1], rect[2] - rect[0], rect[3] - rect[1]);
-      ctx.drawImage(im, rect[0], rect[1], rect[2] - rect[0], rect[3] - rect[1],
-                    rect[0], rect[1], rect[2] - rect[0], rect[3] - rect[1]);
-      ctx.strokeStyle = "#f59e0b";
-      ctx.lineWidth = Math.max(2, Math.round(w / 220));
-      ctx.strokeRect(rect[0], rect[1], rect[2] - rect[0], rect[3] - rect[1]);
-      ctx.restore();
+  function normBoxOf(b) {
+    if (b && Array.isArray(b.norm) && b.norm.length === 4) {
+      return b.norm;
     }
-    $("#btn-clear-crop").classList.toggle("hidden", !state.cropNorm && state.selectedBoxIndex === null);
+    const dw = state.detWidth || (state.queryImgObj && (state.queryImgObj.naturalWidth || state.queryImgObj.width)) || 1;
+    const dh = state.detHeight || (state.queryImgObj && (state.queryImgObj.naturalHeight || state.queryImgObj.height)) || 1;
+    const [x1, y1, x2, y2] = (b && b.box) || [0, 0, 0, 0];
+    return [x1 / dw, y1 / dh, x2 / dw, y2 / dh];
   }
 
-  function renderDetectedChips() {
-    const wrap = $("#detected-chips");
+  function handleCenters(rectPx) {
+    const [x1, y1, x2, y2] = rectPx;
+    const mx = (x1 + x2) / 2;
+    const my = (y1 + y2) / 2;
+    return [
+      { id: "nw", x: x1, y: y1, cursor: "nwse-resize" },
+      { id: "n", x: mx, y: y1, cursor: "ns-resize" },
+      { id: "ne", x: x2, y: y1, cursor: "nesw-resize" },
+      { id: "e", x: x2, y: my, cursor: "ew-resize" },
+      { id: "se", x: x2, y: y2, cursor: "nwse-resize" },
+      { id: "s", x: mx, y: y2, cursor: "ns-resize" },
+      { id: "sw", x: x1, y: y2, cursor: "nesw-resize" },
+      { id: "w", x: x1, y: my, cursor: "ew-resize" },
+    ];
+  }
+
+  function drawCropCanvas(targetCanvas, previewNorm = null) {
+    const im = state.queryImgObj;
+    if (!im || !targetCanvas) return;
+    const cctx = targetCanvas.getContext("2d");
+    const w = im.naturalWidth || im.width;
+    const h = im.naturalHeight || im.height;
+    targetCanvas.width = w;
+    targetCanvas.height = h;
+    cctx.clearRect(0, 0, w, h);
+    cctx.drawImage(im, 0, 0, w, h);
+
+    state.detectedBoxes.forEach((b, idx) => {
+      const [nx1, ny1, nx2, ny2] = normBoxOf(b);
+      const x1 = nx1 * w;
+      const y1 = ny1 * h;
+      const x2 = nx2 * w;
+      const y2 = ny2 * h;
+      const isSel = !state.cropNorm && !previewNorm && state.selectedBoxIndex === idx;
+      cctx.save();
+      cctx.strokeStyle = isSel ? "#f59e0b" : "rgba(56, 189, 248, 0.85)";
+      cctx.lineWidth = Math.max(2, Math.round(w / 240));
+      if (!isSel) cctx.setLineDash([6, 4]);
+      cctx.strokeRect(x1, y1, x2 - x1, y2 - y1);
+      cctx.fillStyle = isSel ? "#f59e0b" : "rgba(56, 189, 248, 0.92)";
+      cctx.font = `bold ${Math.max(12, Math.round(w / 34))}px sans-serif`;
+      const tag = `${b.label} ${Math.round(b.conf * 100)}%`;
+      const tw = cctx.measureText(tag).width + 8;
+      const th = Math.max(18, Math.round(w / 24));
+      cctx.fillRect(x1, Math.max(0, y1 - th), tw, th);
+      cctx.fillStyle = "#0b0e13";
+      cctx.fillText(tag, x1 + 4, Math.max(th - 4, y1 - 4));
+      cctx.restore();
+    });
+
+    const activeNorm = previewNorm || state.cropNorm;
+    if (activeNorm) {
+      const rect = [activeNorm[0] * w, activeNorm[1] * h, activeNorm[2] * w, activeNorm[3] * h];
+      if (rect[2] - rect[0] > 4 && rect[3] - rect[1] > 4) {
+        cctx.save();
+        cctx.fillStyle = "rgba(0,0,0,0.48)";
+        cctx.fillRect(0, 0, w, h);
+        cctx.clearRect(rect[0], rect[1], rect[2] - rect[0], rect[3] - rect[1]);
+        cctx.drawImage(
+          im,
+          rect[0], rect[1], rect[2] - rect[0], rect[3] - rect[1],
+          rect[0], rect[1], rect[2] - rect[0], rect[3] - rect[1],
+        );
+        cctx.strokeStyle = "#f59e0b";
+        cctx.lineWidth = Math.max(2, Math.round(w / 220));
+        cctx.strokeRect(rect[0], rect[1], rect[2] - rect[0], rect[3] - rect[1]);
+
+        const hs = Math.max(8, Math.round(Math.min(w, h) / 48));
+        cctx.fillStyle = "#f59e0b";
+        cctx.strokeStyle = "#0b0e13";
+        cctx.lineWidth = Math.max(1.5, Math.round(w / 450));
+        for (const hd of handleCenters(rect)) {
+          cctx.fillRect(hd.x - hs / 2, hd.y - hs / 2, hs, hs);
+          cctx.strokeRect(hd.x - hs / 2, hd.y - hs / 2, hs, hs);
+        }
+        cctx.restore();
+      }
+    }
+  }
+
+  function updateCropStatusUI() {
+    const im = state.queryImgObj;
+    const hasSel = Boolean(state.cropNorm || state.selectedBoxIndex !== null);
+    $("#btn-clear-crop").classList.toggle("hidden", !hasSel);
+    $("#btn-modal-clear-crop").classList.toggle("hidden", !hasSel);
+    $("#btn-box-to-crop").classList.toggle("hidden", state.selectedBoxIndex === null || Boolean(state.cropNorm));
+
+    const badge = $("#crop-dims-badge");
+    const modalDims = $("#crop-modal-dims");
+    if (!im) {
+      badge.classList.add("hidden");
+      modalDims.textContent = "Toàn bộ ảnh";
+      return;
+    }
+    const w = im.naturalWidth || im.width;
+    const h = im.naturalHeight || im.height;
+    if (state.cropNorm) {
+      const cw = Math.round((state.cropNorm[2] - state.cropNorm[0]) * w);
+      const ch = Math.round((state.cropNorm[3] - state.cropNorm[1]) * h);
+      const pct = Math.round(((cw * ch) / Math.max(1, w * h)) * 100);
+      const txt = `${cw}×${ch}px (${pct}%)`;
+      badge.textContent = txt;
+      badge.classList.remove("hidden");
+      modalDims.textContent = `Ảnh gốc: ${w}×${h}px · Vùng khoanh: ${txt}`;
+    } else if (state.selectedBoxIndex !== null && state.detectedBoxes[state.selectedBoxIndex]) {
+      const b = state.detectedBoxes[state.selectedBoxIndex];
+      const txt = `Vật thể: ${b.label} (${Math.round(b.conf * 100)}%)`;
+      badge.textContent = txt;
+      badge.classList.remove("hidden");
+      modalDims.textContent = `Ảnh gốc: ${w}×${h}px · ${txt}`;
+    } else {
+      badge.textContent = `Toàn ảnh ${w}×${h}px`;
+      badge.classList.remove("hidden");
+      modalDims.textContent = `Ảnh gốc: ${w}×${h}px · Đang tìm toàn ảnh`;
+    }
+  }
+
+  function renderDetectedChipsInto(wrap) {
+    if (!wrap) return;
     wrap.innerHTML = "";
     state.detectedBoxes.forEach((b, idx) => {
       const btn = document.createElement("button");
@@ -509,61 +656,222 @@
       btn.addEventListener("click", () => {
         state.cropNorm = null;
         state.selectedBoxIndex = idx;
-        drawQueryCanvas();
-        renderDetectedChips();
+        syncAllCropViews();
       });
       wrap.appendChild(btn);
     });
   }
 
-  function canvasCoords(e) {
-    const r = canvas.getBoundingClientRect();
-    const scaleX = canvas.width / r.width;
-    const scaleY = canvas.height / r.height;
-    return {
-      x: Math.max(0, Math.min(canvas.width, (e.clientX - r.left) * scaleX)),
-      y: Math.max(0, Math.min(canvas.height, (e.clientY - r.top) * scaleY)),
-    };
+  function syncAllCropViews(previewNorm = null) {
+    drawCropCanvas(canvas, previewNorm);
+    if (!$("#modal-crop").classList.contains("hidden")) {
+      drawCropCanvas(modalCanvas, previewNorm);
+    }
+    renderDetectedChipsInto($("#detected-chips"));
+    renderDetectedChipsInto($("#crop-modal-chips"));
+    updateCropStatusUI();
   }
 
-  canvas.addEventListener("mousedown", (e) => {
-    if (!state.queryImgObj) return;
-    dragging = true;
-    dragStart = canvasCoords(e);
-    dragEnd = dragStart;
-  });
-  window.addEventListener("mousemove", (e) => {
-    if (!dragging) return;
-    dragEnd = canvasCoords(e);
-    drawQueryCanvas();
-  });
-  window.addEventListener("mouseup", () => {
-    if (!dragging) return;
-    dragging = false;
-    const dx = Math.abs(dragEnd.x - dragStart.x);
-    const dy = Math.abs(dragEnd.y - dragStart.y);
-    if (dx > 12 && dy > 12) {
-      state.cropNorm = [
-        Math.min(dragStart.x, dragEnd.x) / canvas.width,
-        Math.min(dragStart.y, dragEnd.y) / canvas.height,
-        Math.max(dragStart.x, dragEnd.x) / canvas.width,
-        Math.max(dragStart.y, dragEnd.y) / canvas.height,
+  function bindCropCanvas(el) {
+    let op = null; // { mode: "draw"|"move"|"resize", handle, downClientX, downClientY, startNorm, origCrop, curNorm }
+
+    function normCoords(e) {
+      const r = el.getBoundingClientRect();
+      if (!r.width || !r.height) return { x: 0, y: 0, r };
+      return {
+        x: Math.max(0, Math.min(1, (e.clientX - r.left) / r.width)),
+        y: Math.max(0, Math.min(1, (e.clientY - r.top) / r.height)),
+        r,
+      };
+    }
+
+    function hitHandleClient(e, r) {
+      if (!state.cropNorm) return null;
+      const rectClient = [
+        r.left + state.cropNorm[0] * r.width,
+        r.top + state.cropNorm[1] * r.height,
+        r.left + state.cropNorm[2] * r.width,
+        r.top + state.cropNorm[3] * r.height,
       ];
-      state.selectedBoxIndex = null;
-      drawQueryCanvas();
-      renderDetectedChips();
-    } else if (state.detectedBoxes.length) {
-      const pt = dragEnd;
-      const hitIdx = state.detectedBoxes.findIndex((b) => {
-        const [x1, y1, x2, y2] = b.box;
-        return pt.x >= x1 && pt.x <= x2 && pt.y >= y1 && pt.y <= y2;
-      });
-      if (hitIdx >= 0) {
-        state.cropNorm = null;
-        state.selectedBoxIndex = hitIdx;
-        drawQueryCanvas();
-        renderDetectedChips();
+      for (const hd of handleCenters(rectClient)) {
+        if (Math.abs(e.clientX - hd.x) <= 10 && Math.abs(e.clientY - hd.y) <= 10) {
+          return hd;
+        }
       }
+      return null;
+    }
+
+    el.addEventListener("mousedown", (e) => {
+      if (!state.queryImgObj || e.button !== 0) return;
+      const pt = normCoords(e);
+      const hd = hitHandleClient(e, pt.r);
+      if (hd) {
+        op = {
+          mode: "resize",
+          handle: hd.id,
+          downClientX: e.clientX,
+          downClientY: e.clientY,
+          startNorm: pt,
+          origCrop: [...state.cropNorm],
+          curNorm: [...state.cropNorm],
+        };
+        return;
+      }
+      if (
+        state.cropNorm
+        && pt.x >= state.cropNorm[0] && pt.x <= state.cropNorm[2]
+        && pt.y >= state.cropNorm[1] && pt.y <= state.cropNorm[3]
+      ) {
+        op = {
+          mode: "move",
+          downClientX: e.clientX,
+          downClientY: e.clientY,
+          startNorm: pt,
+          origCrop: [...state.cropNorm],
+          curNorm: [...state.cropNorm],
+        };
+        return;
+      }
+      op = {
+        mode: "draw",
+        downClientX: e.clientX,
+        downClientY: e.clientY,
+        startNorm: pt,
+        origCrop: null,
+        curNorm: null,
+      };
+    });
+
+    window.addEventListener("mousemove", (e) => {
+      if (!op) {
+        if (e.target === el && state.queryImgObj) {
+          const pt = normCoords(e);
+          const hd = hitHandleClient(e, pt.r);
+          if (hd) {
+            el.style.cursor = hd.cursor;
+          } else if (
+            state.cropNorm
+            && pt.x >= state.cropNorm[0] && pt.x <= state.cropNorm[2]
+            && pt.y >= state.cropNorm[1] && pt.y <= state.cropNorm[3]
+          ) {
+            el.style.cursor = "move";
+          } else {
+            el.style.cursor = "crosshair";
+          }
+        }
+        return;
+      }
+      const pt = normCoords(e);
+      const im = state.queryImgObj;
+      const minW = Math.max(0.01, 16 / Math.max(1, (im && (im.naturalWidth || im.width)) || 1000));
+      const minH = Math.max(0.01, 16 / Math.max(1, (im && (im.naturalHeight || im.height)) || 1000));
+
+      if (op.mode === "move") {
+        const dx = pt.x - op.startNorm.x;
+        const dy = pt.y - op.startNorm.y;
+        const bw = op.origCrop[2] - op.origCrop[0];
+        const bh = op.origCrop[3] - op.origCrop[1];
+        const nx1 = Math.max(0, Math.min(1 - bw, op.origCrop[0] + dx));
+        const ny1 = Math.max(0, Math.min(1 - bh, op.origCrop[1] + dy));
+        op.curNorm = [nx1, ny1, nx1 + bw, ny1 + bh];
+        syncAllCropViews(op.curNorm);
+        return;
+      }
+
+      if (op.mode === "resize") {
+        let [x1, y1, x2, y2] = op.origCrop;
+        const h = op.handle;
+        if (h.includes("w")) x1 = Math.max(0, Math.min(x2 - minW, pt.x));
+        if (h.includes("e")) x2 = Math.min(1, Math.max(x1 + minW, pt.x));
+        if (h.includes("n")) y1 = Math.max(0, Math.min(y2 - minH, pt.y));
+        if (h.includes("s")) y2 = Math.min(1, Math.max(y1 + minH, pt.y));
+        op.curNorm = [x1, y1, x2, y2];
+        syncAllCropViews(op.curNorm);
+        return;
+      }
+
+      const dCssX = Math.abs(e.clientX - op.downClientX);
+      const dCssY = Math.abs(e.clientY - op.downClientY);
+      if (dCssX >= 8 && dCssY >= 8) {
+        op.curNorm = [
+          Math.min(op.startNorm.x, pt.x),
+          Math.min(op.startNorm.y, pt.y),
+          Math.max(op.startNorm.x, pt.x),
+          Math.max(op.startNorm.y, pt.y),
+        ];
+        syncAllCropViews(op.curNorm);
+      }
+    });
+
+    window.addEventListener("mouseup", (e) => {
+      if (!op) return;
+      const curOp = op;
+      op = null;
+      if (curOp.mode === "move" || curOp.mode === "resize") {
+        if (curOp.curNorm) {
+          state.cropNorm = curOp.curNorm;
+          state.selectedBoxIndex = null;
+          syncAllCropViews();
+        }
+        return;
+      }
+      const dCssX = Math.abs(e.clientX - curOp.downClientX);
+      const dCssY = Math.abs(e.clientY - curOp.downClientY);
+      if (dCssX >= 8 && dCssY >= 8 && curOp.curNorm) {
+        state.cropNorm = curOp.curNorm;
+        state.selectedBoxIndex = null;
+        syncAllCropViews();
+      } else if (state.detectedBoxes.length) {
+        const pt = normCoords(e);
+        const hitIdx = state.detectedBoxes.findIndex((b) => {
+          const [nx1, ny1, nx2, ny2] = normBoxOf(b);
+          return pt.x >= nx1 && pt.x <= nx2 && pt.y >= ny1 && pt.y <= ny2;
+        });
+        if (hitIdx >= 0) {
+          state.cropNorm = null;
+          state.selectedBoxIndex = hitIdx;
+          syncAllCropViews();
+        }
+      }
+    });
+  }
+
+  bindCropCanvas(canvas);
+  bindCropCanvas(modalCanvas);
+
+  function openCropModal() {
+    if (!state.queryImgObj) return;
+    $("#modal-crop").classList.remove("hidden");
+    syncAllCropViews();
+  }
+  canvas.addEventListener("dblclick", openCropModal);
+  $("#btn-expand-crop").addEventListener("click", (e) => { e.stopPropagation(); openCropModal(); });
+  $("#btn-box-to-crop").addEventListener("click", () => {
+    if (state.selectedBoxIndex === null || !state.detectedBoxes[state.selectedBoxIndex]) return;
+    state.cropNorm = [...normBoxOf(state.detectedBoxes[state.selectedBoxIndex])];
+    state.selectedBoxIndex = null;
+    syncAllCropViews();
+  });
+  $("#btn-modal-clear-crop").addEventListener("click", () => {
+    state.cropNorm = null;
+    state.selectedBoxIndex = null;
+    syncAllCropViews();
+  });
+  $("#btn-modal-apply").addEventListener("click", () => {
+    $("#modal-crop").classList.add("hidden");
+    syncAllCropViews();
+  });
+  $("#btn-modal-search").addEventListener("click", () => {
+    $("#modal-crop").classList.add("hidden");
+    syncAllCropViews();
+    runSearch();
+  });
+  window.addEventListener("keydown", (e) => {
+    if ($("#modal-crop").classList.contains("hidden")) return;
+    if (e.key === "Escape") $("#modal-crop").classList.add("hidden");
+    else if (e.key === "Enter") {
+      e.preventDefault();
+      $("#btn-modal-search").click();
     }
   });
 
@@ -573,6 +881,8 @@
     state.cropNorm = null;
     state.selectedBoxIndex = null;
     state.detectedBoxes = [];
+    state.detWidth = 0;
+    state.detHeight = 0;
     if (state.queryImageUrl) URL.revokeObjectURL(state.queryImageUrl);
 
     const url = blob ? URL.createObjectURL(blob) : `/api/image?path=${encodeURIComponent(pathFallback)}`;
@@ -581,21 +891,20 @@
     const im = new Image();
     im.onload = async () => {
       state.queryImgObj = im;
+      $("#dropzone").classList.add("has-image");
       $("#dropzone-empty").classList.add("hidden");
       $("#query-canvas-wrap").classList.remove("hidden");
-      drawQueryCanvas();
+      syncAllCropViews();
       updateWeightVisibility();
       try {
         const fd = new FormData();
         if (blob) fd.append("image", blob, "query.jpg");
         else fd.append("image_path", pathFallback);
         const det = await api("/api/detect_query", { method: "POST", body: fd });
+        state.detWidth = det.width || 0;
+        state.detHeight = det.height || 0;
         state.detectedBoxes = det.boxes || [];
-        if (state.detectedBoxes.length && getActiveMode() === "Theo vật thể (YOLO)") {
-          state.selectedBoxIndex = 0;
-        }
-        drawQueryCanvas();
-        renderDetectedChips();
+        syncAllCropViews();
       } catch {}
     };
     im.src = url;
@@ -606,11 +915,15 @@
     state.queryPath = "";
     state.queryImgObj = null;
     state.detectedBoxes = [];
+    state.detWidth = 0;
+    state.detHeight = 0;
     state.cropNorm = null;
     state.selectedBoxIndex = null;
+    $("#dropzone").classList.remove("has-image");
     $("#query-canvas-wrap").classList.add("hidden");
     $("#dropzone-empty").classList.remove("hidden");
     $("#detected-chips").innerHTML = "";
+    $("#crop-dims-badge").classList.add("hidden");
     updateWeightVisibility();
   }
 
@@ -626,8 +939,7 @@
     e.stopPropagation();
     state.cropNorm = null;
     state.selectedBoxIndex = null;
-    drawQueryCanvas();
-    renderDetectedChips();
+    syncAllCropViews();
   });
   $("#btn-clear-query").addEventListener("click", () => {
     clearQueryImage();
@@ -640,7 +952,7 @@
   // Dropzone & Paste
   const dz = $("#dropzone");
   dz.addEventListener("click", (e) => {
-    if (e.target === dz || e.target.closest(".dropzone-empty")) $("#file-input").click();
+    if (!state.queryImgObj && (e.target === dz || e.target.closest(".dropzone-empty"))) $("#file-input").click();
   });
   $("#file-input").addEventListener("change", (e) => {
     const f = e.target.files[0];
@@ -674,11 +986,6 @@
     b.addEventListener("click", () => {
       $$("#mode-seg .seg-btn").forEach((x) => x.classList.remove("active"));
       b.classList.add("active");
-      if (b.dataset.mode === "Theo vật thể (YOLO)" && state.detectedBoxes.length && state.selectedBoxIndex === null && !state.cropNorm) {
-        state.selectedBoxIndex = 0;
-        drawQueryCanvas();
-        renderDetectedChips();
-      }
     });
   });
 
@@ -724,7 +1031,7 @@
       fd.append("label_filter", $("#flt-label").value);
       fd.append("min_score", $("#rng-minscore").value);
       if (state.cropNorm) fd.append("crop_box", JSON.stringify(state.cropNorm));
-      if (state.selectedBoxIndex !== null) fd.append("box_index", String(state.selectedBoxIndex));
+      fd.append("box_index", state.selectedBoxIndex !== null ? String(state.selectedBoxIndex) : "-1");
 
       const res = await api("/api/search", { method: "POST", body: fd });
       state.hits = res.hits || [];
@@ -1280,6 +1587,73 @@
       $("#modal-legacy").classList.add("hidden");
       await loadState();
     } catch (e) { $("#leg-msg").textContent = e.message; }
+  });
+
+  // ---------------- Merge / Sync Modal ----------------
+  function openMergeModal() {
+    $("#merge-msg").textContent = "";
+    $("#merge-preview").classList.add("hidden");
+    $("#btn-merge-run").classList.add("hidden");
+    $("#modal-merge").classList.remove("hidden");
+  }
+  $("#btn-open-merge-lib").addEventListener("click", openMergeModal);
+  $("#btn-open-merge-maint").addEventListener("click", openMergeModal);
+  $("#btn-merge-pick").addEventListener("click", async () => {
+    const r = await api("/api/dialog/folder", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ title: "Chọn thư mục index nguồn để gộp / đồng bộ" }),
+    });
+    if (!r.path) return;
+    $("#merge-folder").value = r.path;
+    $("#merge-msg").textContent = "";
+    try {
+      const info = await api("/api/index/merge/preview", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ other_dir: r.path }),
+      });
+      const lines = [
+        `Model máy này: ${info.local_model} | Nguồn: ${info.other_model}`,
+        `Shard chung: ${info.common_shards} | Riêng máy này: ${info.only_local_shards} | Riêng nguồn: ${info.only_other_shards}`,
+        `Sẽ nhận thêm: +${info.new_segments_in} segment (${info.new_vectors_in} vector)`,
+        `Sẽ gửi ngược (nếu bật 2 chiều): +${info.new_segments_out} segment (${info.new_vectors_out} vector)`,
+      ];
+      $("#merge-preview").textContent = lines.join("\n");
+      $("#merge-preview").classList.remove("hidden");
+      if (info.compatible) {
+        $("#btn-merge-run").classList.remove("hidden");
+      } else {
+        $("#btn-merge-run").classList.add("hidden");
+        $("#merge-msg").textContent = info.error || "Model không tương thích.";
+      }
+    } catch (e) {
+      $("#merge-preview").classList.add("hidden");
+      $("#btn-merge-run").classList.add("hidden");
+      $("#merge-msg").textContent = e.message;
+    }
+  });
+  $("#btn-merge-run").addEventListener("click", async () => {
+    const btn = $("#btn-merge-run");
+    btn.disabled = true;
+    $("#merge-msg").textContent = "Đang đồng bộ…";
+    try {
+      const res = await api("/api/index/merge/run", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          other_dir: $("#merge-folder").value,
+          two_way: $("#merge-two-way").checked,
+        }),
+      });
+      toast(`Đã gộp xong: +${res.segments_copied_in} segment mới.`);
+      $("#modal-merge").classList.add("hidden");
+      await loadState();
+    } catch (e) {
+      $("#merge-msg").textContent = e.message;
+    } finally {
+      btn.disabled = false;
+    }
   });
 
   // ---------------- Maintenance ----------------
