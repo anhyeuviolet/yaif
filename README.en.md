@@ -146,7 +146,10 @@ Requires **Python 3.11+** (*Install for me only* is sufficient, no Admin rights 
 
 When running from source, `imagefinder_config.ini` and `index/` stay inside the repo folder for full portable compatibility.
 
-#### GPU Acceleration (NVIDIA CUDA)
+#### GPU acceleration (automatic)
+Nothing to install: with **Device** set to automatic, indexing 64 or more images tries the discrete GPU through DirectML (NVIDIA, AMD, Intel Arc). The card is used only if it gives the same results as the CPU and is clearly faster. If it does not fit, hangs or fails midway, the app switches to the CPU and carries on without losing images. The first run takes about 20 seconds of preparation and 400 MB in the data folder.
+
+#### CUDA (optional, when running from source)
 ```bat
 .venv\Scripts\python.exe -m pip install --force-reinstall --index-url https://download.pytorch.org/whl/cu121 torch torchvision
 ```

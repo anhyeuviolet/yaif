@@ -305,6 +305,22 @@ class CatalogManager:
         except Exception:
             return False
 
+    def busy(self) -> bool:
+        """Đang quét, hoặc chưa có tin gì từ tiến trình danh mục."""
+        with self._lock:
+            roots = self._status.get("roots")
+        return not roots or any(r.get("state") in ("scanning", "starting") for r in roots)
+
+    def marks(self) -> Optional[dict]:
+        """Danh mục đang tới đâu; dùng với ``images_since``."""
+        ix = self.index()
+        return ix.marks() if ix and self.cfg.catalog_enabled else None
+
+    def images_since(self, root: str, marks: dict) -> int:
+        """Số ảnh được thêm hoặc sửa trong ``root`` kể từ mốc ``marks``."""
+        ix = self.index()
+        return ix.count_since(root, marks, [e[1:] for e in sorted(ALLOWED_EXTS)]) if ix else 0
+
     def open_refusal(self, path: str) -> str:
         """Lý do không được mở tệp này từ app; rỗng nếu được."""
         if not path or is_cloud(path):

@@ -24,6 +24,7 @@ from fastapi.staticfiles import StaticFiles
 from PIL import Image
 
 from . import APP_DISPLAY_NAME, __version__, autostart, netdrive, paths
+from .autoindex import AutoIndexer
 from .catalog.manager import CatalogManager
 from .catalog.query import QueryError
 from .cloud import CloudError, CloudURI, is_cloud, registry, root_uri
@@ -155,6 +156,11 @@ class JobState:
         self.bus = bus
         self.on_index_updated = on_index_updated
         self.on_notify = on_notify
+        self.on_started: Callable[[List[str]], None] = lambda roots: None
+        # (thành công, bị dừng, các nguồn đã làm trọn vẹn)
+        self.on_finished: Callable[[bool, bool, List[str]], None] = lambda ok, stopped, roots: None
+        self._closing = False
+        self._background = False
         self._lock = threading.Lock()
         self.index_proc: Optional[subprocess.Popen] = None
         self.doctor_proc: Optional[subprocess.Popen] = None
@@ -176,15 +182,22 @@ class JobState:
                 "doctor": dict(self.doctor_status),
             }
 
-    def start_index(self, cfg: Config, prune: bool = True) -> None:
+    def start_index(self, cfg: Config, prune: bool = True, roots: Optional[List[str]] = None,
+                    background: bool = False) -> None:
+        """``roots``: chỉ cập nhật các nguồn này. ``background``: chạy ưu tiên thấp, không hiện thông báo khi xong."""
         with self._lock:
+            if self._closing:
+                raise HTTPException(409, "App đang thoát.")
             if self.index_proc and self.index_proc.poll() is None:
                 raise HTTPException(409, "Tiến trình cập nhật index đang chạy.")
             if not cfg.image_roots:
                 raise HTTPException(400, "Chưa có thư mục ảnh nào. Hãy thêm thư mục trước.")
             out = Path(cfg.index_directory)
             args: List[str] = []
-            for r in cfg.image_roots:
+            use = [r for r in cfg.image_roots if roots is None or r in roots]
+            if not use:
+                raise HTTPException(400, "Nguồn cần cập nhật không còn trong danh sách.")
+            for r in use:
                 args += ["--root", r]
             args += [
                 "--out", str(out),
@@ -206,6 +219,10 @@ class JobState:
                 args.append("--no-prune")
             if cfg.download_cloud_files:
                 args.append("--download-cloud")
+            if background:
+                args.append("--background")
+            self._background = background
+            self.on_started(use)
             proc = spawn("index", args, stdin=True)
             self.index_proc = proc
             self.progress = {
@@ -221,7 +238,12 @@ class JobState:
         self.bus.publish("index_progress", dict(self.progress))
         threading.Thread(target=self._pump_index, args=(proc,), daemon=True).start()
 
+    def _pass_label(self) -> str:
+        return {"index_global": "Lượt 1/2 (tìm bằng hình, mô tả): ",
+                "index_objects": "Lượt 2/2 (vật thể): "}.get(self.progress["phase"], "")
+
     def _pump_index(self, proc: subprocess.Popen) -> None:
+        stopped, roots_ok = False, []
         try:
             for raw in iter(proc.stdout.readline, b""):
                 line = raw.decode("utf-8", errors="replace").rstrip()
@@ -229,6 +251,12 @@ class JobState:
                     continue
                 if not line.startswith("@@"):
                     self.bus.log(line)
+                    continue
+                if line.startswith("@@ROOTS_OK "):
+                    try:
+                        roots_ok = [str(r) for r in json.loads(line[len("@@ROOTS_OK "):])]
+                    except (ValueError, TypeError):
+                        pass
                     continue
                 parts = line[2:].split()
                 ev, args = parts[0], parts[1:]
@@ -240,12 +268,14 @@ class JobState:
                             "scan": "Đang quét thư mục…",
                             "load_model": "Đang nạp model AI…",
                             "index": "Đang xử lý ảnh…",
+                            "index_global": "Lượt 1/2: đang phân tích ảnh…",
+                            "index_objects": "Lượt 2/2: đang nhận diện vật thể…",
                         }.get(ph, ph)
                     elif ev == "TOTAL":
                         tot = int(args[0])
                         self.progress["total"] = tot
                         self.progress["done"] = 0
-                        self.progress["message"] = f"0 / {tot}"
+                        self.progress["message"] = f"{self._pass_label()}0 / {tot}"
                     elif ev == "PROGRESS" and len(args) >= 2:
                         done, tot = int(args[0]), int(args[1])
                         rate = args[2] if len(args) > 2 else "0"
@@ -255,13 +285,14 @@ class JobState:
                             "total": tot,
                             "rate": rate,
                             "eta": _fmt_eta(eta),
-                            "message": f"{done} / {tot} · {rate} ảnh/s · còn {_fmt_eta(eta)}",
+                            "message": f"{self._pass_label()}{done} / {tot} · {rate} ảnh/s · còn {_fmt_eta(eta)}",
                         })
                     elif ev == "COMMIT":
                         self.on_index_updated()
                     elif ev == "DONE":
                         self.progress["message"] = "✔ Hoàn tất"
                     elif ev == "STOPPED":
+                        stopped = True
                         self.progress["message"] = "Đã dừng — phần đã xử lý được lưu"
                     elif ev == "FAILED":
                         self.progress["message"] = "✖ Lỗi — xem nhật ký"
@@ -279,11 +310,12 @@ class JobState:
             elif rc != 0:
                 self.progress["message"] = f"✖ Indexer lỗi (mã {rc})"
             snap = dict(self.progress)
+        self.on_finished(rc == 0, stopped, roots_ok if rc == 0 and not stopped else [])
         self.on_index_updated()
         self.bus.log("✔ Indexer kết thúc." if rc == 0 else f"✖ Indexer kết thúc với mã {rc}.")
         self.bus.publish("index_progress", snap)
         self.bus.publish("state_changed", {})
-        if self.on_notify and rc == 0:
+        if self.on_notify and rc == 0 and not self._background:
             self.on_notify("Đã cập nhật index xong.")
 
     def stop_index(self, wait: bool = False) -> None:
@@ -348,6 +380,8 @@ class JobState:
         self.bus.publish("state_changed", {})
 
     def shutdown(self) -> None:
+        with self._lock:
+            self._closing = True
         self.stop_index(wait=True)
         with self._lock:
             dp = self.doctor_proc
@@ -389,6 +423,9 @@ class AppState:
         self.jobs = JobState(self.bus, self.reload_engine, on_notify=on_notify)
         self.catalog = CatalogManager(self.cfg, self.bus)
         self.engine.file_exists_hint = self.catalog.known_file
+        self.auto_index = AutoIndexer(self)
+        self.jobs.on_started = self.auto_index.index_started
+        self.jobs.on_finished = self.auto_index.index_finished
         quit_cb = getattr(window_controller, "quit_app", None)
         self.updater = UpdateManager(bus=self.bus, on_quit=quit_cb)
 
@@ -396,7 +433,13 @@ class AppState:
         self.catalog.sync()
         self.bus.publish("state_changed", {})
 
+    def start_background(self) -> None:
+        """Danh mục tệp và tự phân tích ảnh mới (chỉ app chính gọi)."""
+        self.catalog.start()
+        self.auto_index.start()
+
     def shutdown(self) -> None:
+        self.auto_index.stop()
         self.catalog.stop()
         self.jobs.shutdown()
 
@@ -471,6 +514,7 @@ class AppState:
                     "start_minimized": c.get_startup("start_minimized"),
                     "start_search_server": c.get_startup("start_search_server"),
                     "auto_index_on_start": c.get_startup("auto_index_on_start"),
+                    "auto_index_new": c.get_startup("auto_index_new"),
                     "minimize_to_tray": c.get_startup("minimize_to_tray"),
                     "auto_check_updates": c.get_startup("auto_check_updates"),
                 },
@@ -1131,6 +1175,14 @@ def create_app(cfg: Optional[Config] = None, index_dir: Optional[Path] = None,
             raise HTTPException(400, str(e))
 
     # ------------------------------------------------------------------ Indexer / Doctor / Legacy
+    @app.post("/api/gpu/retry")
+    def retry_gpu():
+        from .gpu import accel
+
+        accel.forget()
+        state.bus.log("Sẽ kiểm tra lại card đồ hoạ ở lần index tới.")
+        return {"ok": True}
+
     @app.post("/api/index/start")
     def start_index(body: Optional[dict] = None):
         prune = bool((body or {}).get("prune", True))
@@ -1217,6 +1269,7 @@ def create_app(cfg: Optional[Config] = None, index_dir: Optional[Path] = None,
             raise HTTPException(404, f"Không tìm thấy shard {shard_id}.")
         with IndexLock(idx_dir):
             shutil.rmtree(sd)
+        state.auto_index.forget()
         state.reload_engine()
         state.bus.log(f"🗑 Đã xoá shard {shard_id}")
         state.bus.publish("state_changed", {})
@@ -1339,7 +1392,7 @@ def create_app(cfg: Optional[Config] = None, index_dir: Optional[Path] = None,
                     pass
         startup = body.get("startup")
         if isinstance(startup, dict):
-            for sk in ("start_minimized", "start_search_server", "auto_index_on_start",
+            for sk in ("start_minimized", "start_search_server", "auto_index_on_start", "auto_index_new",
                        "minimize_to_tray", "auto_check_updates"):
                 if sk in startup:
                     c.set_startup(sk, bool(startup[sk]))

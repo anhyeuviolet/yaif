@@ -56,6 +56,7 @@ DEFAULTS: Dict[str, Dict[str, str]] = {
         "start_minimized": "true",
         "start_search_server": "true",
         "auto_index_on_start": "false",
+        "auto_index_new": "true",  # tự phân tích ảnh mới trong nguồn đã index (autoindex.py)
         "minimize_to_tray": "true",
         "auto_check_updates": "true",
     },

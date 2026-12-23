@@ -341,7 +341,7 @@ def _startup_background(ctrl: DesktopController, autostarted: bool) -> None:
 
     # Danh mục tệp: chạy sau khi ổ mạng đã nối lại để khỏi báo mất kết nối oan.
     if not ctrl._quitting.is_set():
-        state.catalog.start()
+        state.start_background()
 
     # 2. Nhập bản portable cũ nếu installer có đánh dấu
     from .legacy import LegacyError, take_pending_marker, import_legacy

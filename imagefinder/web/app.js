@@ -185,6 +185,7 @@
     $("#set-autostart").disabled = !(d.autostart && d.autostart.supported);
     $("#set-start-min").checked = Boolean(st.start_minimized);
     $("#set-auto-index").checked = Boolean(st.auto_index_on_start);
+    $("#set-auto-new").checked = st.auto_index_new !== false;
     $("#set-min-tray").checked = Boolean(st.minimize_to_tray);
     $("#set-auto-update").checked = st.auto_check_updates !== false;
     updateAutoUpdateUI(d.update);
@@ -1737,6 +1738,7 @@
           startup: {
             start_minimized: $("#set-start-min").checked,
             auto_index_on_start: $("#set-auto-index").checked,
+            auto_index_new: $("#set-auto-new").checked,
             minimize_to_tray: $("#set-min-tray").checked,
             auto_check_updates: $("#set-auto-update").checked,
           },
@@ -1749,6 +1751,9 @@
   $("#set-yolo-model").addEventListener("change", (e) => {
     const picked = (state.yoloPresets || []).find((x) => x.weights === e.target.value);
     $("#yolo-model-desc").textContent = picked ? picked.desc : "";
+  });
+  $("#btn-gpu-retry").addEventListener("click", async () => {
+    try { await api("/api/gpu/retry", { method: "POST" }); toast("Sẽ kiểm tra lại card ở lần index tới."); } catch (e) { toast(e.message, "err"); }
   });
   $("#btn-check-update").addEventListener("click", async () => {
     const btn = $("#btn-check-update");

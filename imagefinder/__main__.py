@@ -14,7 +14,7 @@ import multiprocessing
 import sys
 from typing import List, Optional
 
-COMMANDS = ("launcher", "index", "search", "doctor", "catalog")
+COMMANDS = ("launcher", "index", "search", "doctor", "catalog", "gpu")
 
 
 def main(argv: Optional[List[str]] = None) -> int:
@@ -33,6 +33,8 @@ def main(argv: Optional[List[str]] = None) -> int:
         from .doctor import main as run
     elif cmd == "catalog":
         from .catalog.service import main as run
+    elif cmd == "gpu":
+        from .gpu.worker import main as run
     else:
         from .launcher import main as run
     return int(run(rest) or 0)

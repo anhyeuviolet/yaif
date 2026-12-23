@@ -722,6 +722,38 @@ class CatalogIndex:
         n = np.bincount(s.files.grp[s.files.alive], minlength=len(GROUPS))
         return {g.id: int(n[i]) for i, g in enumerate(GROUPS)}
 
+    def marks(self) -> Optional[dict]:
+        if not self.db.exists():
+            return None
+        try:
+            d = dict(self._query("SELECT name,seq FROM sqlite_sequence"))
+        except sqlite3.Error:
+            return None
+        return {"files": int(d.get("files", 0)), "log": int(d.get("log", 0))}
+
+    def count_since(self, root: str, marks: dict, exts: Sequence[str]) -> int:
+        """Số tệp có đuôi trong ``exts`` nằm trong thư mục ``root`` được thêm, sửa hoặc đổi chỗ sau mốc."""
+        now = self.marks() or {"files": 0, "log": 0}
+        fid, seq = int(marks.get("files", 0)), int(marks.get("log", 0))
+        if now["files"] < fid or now["log"] < seq:
+            fid = seq = 0  # kho đã được tạo lại, mốc cũ không còn nghĩa
+        if now == {"files": fid, "log": seq}:
+            return 0
+        loc = self.locate_dir(root)
+        if loc is None:
+            return 0
+        top = self._query("SELECT id FROM dirs WHERE root=? AND rel=?", (loc[1], loc[2]))
+        if not top:
+            return 0
+        q = ",".join("?" * len(exts))
+        return int(self._query(
+            "WITH RECURSIVE s(id) AS (SELECT ? UNION ALL SELECT d.id FROM dirs d JOIN s ON d.parent=s.id), "
+            f"n(id) AS (SELECT id FROM files WHERE id>? "
+            f"UNION SELECT ref FROM log WHERE seq>? AND kind={LOG_FILE} "
+            f"UNION SELECT f.id FROM log l JOIN files f ON f.dir=l.ref WHERE l.seq>? AND l.kind={LOG_DIR}) "
+            f"SELECT count(*) FROM n JOIN files f ON f.id=n.id WHERE f.ext IN ({q}) AND f.dir IN s",
+            [top[0][0], fid, seq, seq, *exts])[0][0])
+
     def has_file(self, path: str) -> Optional[bool]:
         """Tệp có trong danh mục không; None nếu thư mục chứa nó chưa có trong danh mục."""
         folder, name = os.path.split(str(path))

@@ -234,7 +234,67 @@ class ClipEmbedder:
         return f.cpu().numpy().astype("float32")
 
     def embed_tensors(self, tensors: Sequence) -> np.ndarray:
-        return self._encode(self.model.encode_image, self.torch.stack(list(tensors), 0))
+        x = self.torch.stack(list(tensors), 0)
+        if self.accel is not None and self.accel.alive:
+            from .gpu.accel import CLIP_BATCH
+
+            out = []
+            for i in range(0, len(x), CLIP_BATCH):
+                part = x[i:i + CLIP_BATCH]
+                y = self.accel.run(self.accel_name, part.numpy())
+                out.append(y if y is not None else self._encode(self.model.encode_image, part))
+            return np.concatenate(out, axis=0)
+        return self._encode(self.model.encode_image, x)
+
+    # ---- phần cho card đồ hoạ (gpu/accel.py)
+    accel = None
+    accel_name = "clip"
+    accel_batch = 16
+
+    def accel_key(self) -> list:
+        import open_clip
+
+        f = clip_weights_file(self.model_name, self.pretrained)
+        return [self.model_name, self.pretrained, f.stat().st_size if f else 0, int(f.stat().st_mtime) if f else 0,
+                open_clip.__version__, self.torch.__version__]
+
+    accel_supported = True
+
+    def accel_sample(self) -> np.ndarray:
+        return np.random.default_rng(1).standard_normal(self.accel_shape(2), dtype=np.float32)
+
+    def accel_shape(self, n: int) -> tuple:
+        from PIL import Image
+
+        return (n, *self.preprocess(Image.new("RGB", (64, 64))).shape)
+
+    def run_cpu(self, x: np.ndarray) -> np.ndarray:
+        return self._encode(self.model.encode_image, self.torch.from_numpy(x))
+
+    @staticmethod
+    def accel_same(a: np.ndarray, b: np.ndarray) -> bool:
+        return bool(((a * b).sum(axis=1) > 0.9999).all() and (abs(np.linalg.norm(a, axis=1) - 1) < 1e-3).all())
+
+    def export_onnx(self, path: str) -> None:
+        torch, clip = self.torch, self.model
+
+        class Visual(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.clip = clip
+
+            def forward(self, x):
+                return torch.nn.functional.normalize(self.clip.encode_image(x).float(), dim=-1)
+
+        fast = torch.backends.mha.get_fastpath_enabled()
+        torch.backends.mha.set_fastpath_enabled(False)  # đường tắt này không có phép tương đương trong ONNX
+        try:
+            with torch.no_grad():
+                torch.onnx.export(Visual().eval(), torch.zeros(self.accel_shape(2)), path, input_names=["x"],
+                                  output_names=["y"], dynamic_axes={"x": {0: "batch"}, "y": {0: "batch"}},
+                                  opset_version=17, dynamo=False)
+        finally:
+            torch.backends.mha.set_fastpath_enabled(fast)
 
     def embed_images(self, images: Sequence) -> np.ndarray:
         return self.embed_tensors([self.preprocess(im) for im in images])
@@ -272,6 +332,124 @@ class Detector:
                 f"Không nạp/tải được {self.weights} (lần đầu cần Internet tới github.com, hoặc chép "
                 f"file vào {paths.models_dir()}). Chi tiết: {e}") from e
         self.names = self.model.names
+        self.model.add_callback("on_predict_start", self._route_to_accel)
+
+    # ---- phần cho card đồ hoạ (gpu/accel.py)
+    accel = None
+    accel_name = "yolo"
+    accel_batch = 4
+
+    def _route_to_accel(self, predictor) -> None:
+        """Chỉ thay đúng bước tính của mạng; thu nhỏ ảnh và lọc hộp vẫn do ultralytics làm như cũ."""
+        net = predictor.model
+        if self.accel is None or getattr(net, "_accel_routed", False):
+            return
+        cpu = net.forward
+
+        def forward(im, *args, **kwargs):
+            if self.accel is not None and self.accel.alive:
+                y = self.accel.run(self.accel_name, im.numpy(), conf=self.conf)
+                if y is not None:
+                    return _torch().from_numpy(y)
+            return cpu(im, *args, **kwargs)
+
+        net.forward = forward
+        net._accel_routed = True
+
+    def accel_key(self) -> list:
+        import ultralytics
+
+        p = Path(yolo_weights_path(self.weights))
+        return [self.weights, p.stat().st_size, int(p.stat().st_mtime), int(self.imgsz), ultralytics.__version__,
+                _torch().__version__]
+
+    accel_top = True  # có đầu ra "top"
+
+    @property
+    def accel_supported(self) -> bool:
+        """YOLOv10 (end2end) và các loại không phải nhận diện hộp có dạng kết quả khác."""
+        try:
+            return self.model.task == "detect" and not getattr(self.model.model.model[-1], "end2end", False)
+        except Exception:
+            return False
+
+    def accel_sample(self) -> np.ndarray:
+        """Hai ảnh không vuông (ultralytics cắt bớt viền khi cả lô cùng tỉ lệ), có vật thể thật."""
+        import ultralytics
+        from PIL import Image
+
+        n, c, h, w = self.accel_shape(2)
+        h = max(32, h // 64 * 32)
+        x = np.random.default_rng(2).random((n, c, h, w), dtype=np.float32)
+        f = Path(ultralytics.__file__).parent / "assets" / "bus.jpg"
+        if f.is_file():
+            with Image.open(f) as im:
+                im = im.convert("RGB")
+                half = np.asarray(im.resize((w // 2, h)), dtype=np.float32).transpose(2, 0, 1) / 255
+            x[0, :, :, :w // 2] = half
+            x[0, :, :, w - w // 2:] = half[:, :, ::-1]
+        return x
+
+    def accel_shape(self, n: int) -> tuple:
+        s = max(32, int(self.imgsz) // 32 * 32)
+        return (n, 3, s, s)
+
+    def _net(self, export: bool):
+        """Bản sao của mạng, đã gộp lớp như lúc ultralytics dự đoán."""
+        import copy
+
+        from ultralytics.nn.modules import C2f, Detect
+
+        net = copy.deepcopy(self.model.model).cpu().float().eval()
+        net = net.fuse(verbose=False)
+        for p in net.parameters():
+            p.requires_grad = False
+        if export:
+            for m in net.modules():
+                if isinstance(m, Detect):
+                    m.dynamic, m.export, m.format = True, True, "onnx"
+                elif isinstance(m, C2f):
+                    m.forward = m.forward_split
+        return net
+
+    def run_cpu(self, x: np.ndarray) -> np.ndarray:
+        torch = _torch()
+        with torch.inference_mode():
+            y = self._net(False)(torch.from_numpy(x))
+        return (y[0] if isinstance(y, (list, tuple)) else y).numpy()
+
+    @staticmethod
+    def accel_same(a: np.ndarray, b: np.ndarray) -> bool:
+        return bool(np.abs(a[:, :4] - b[:, :4]).max() < 1.0 and np.abs(a[:, 4:] - b[:, 4:]).max() < 0.01)
+
+    def export_onnx(self, path: str) -> None:
+        """Hai đầu ra: ``output0`` là kết quả gốc (để đối chiếu với CPU); ``top`` chỉ giữ TOP ô điểm cao
+        nhất, theo đúng thứ tự gốc, do card tự chọn. Kết quả gốc tới 20 MB mỗi ảnh, chép về rất chậm."""
+        from .gpu.worker import TOP
+
+        torch = _torch()
+        net = self._net(True)
+
+        class Top(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.net = net
+
+            def forward(self, images):
+                y = self.net(images)
+                wide = torch.nn.functional.pad(y, (0, TOP))  # ảnh rất dẹt có ít hơn TOP ô
+                ix = wide[:, 4:].amax(1).topk(TOP, dim=1).indices
+                ix = -((-ix.float()).topk(TOP, dim=1).values)  # xếp lại tăng dần
+                ix = ix.long().unsqueeze(1).expand(-1, wide.shape[1], -1)
+                return y, wide.gather(2, ix)
+
+        x = torch.zeros(self.accel_shape(2))
+        with torch.no_grad():
+            net(x)
+            torch.onnx.export(Top().eval(), x, path, input_names=["images"], output_names=["output0", "top"],
+                              opset_version=17, dynamo=False,
+                              dynamic_axes={"images": {0: "batch", 2: "height", 3: "width"},
+                                            "output0": {0: "batch", 2: "anchors"}, "top": {0: "batch"}})
 
     def detect(self, images: Sequence) -> List[List[tuple]]:
         """Mỗi ảnh -> danh sách (x1, y1, x2, y2, label, conf)."""

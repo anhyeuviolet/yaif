@@ -1,7 +1,7 @@
 # -*- mode: python ; coding: utf-8 -*-
 # PyInstaller spec — build 2 exe dùng chung thư viện:
 #   ImageFinder.exe        (GUI, không console)  -> desktop app (pywebview / App Mode + FastAPI)
-#   ImageFinderWorker.exe  (console, chạy ẩn)    -> index / search / doctor / catalog
+#   ImageFinderWorker.exe  (console, chạy ẩn)    -> index / search / doctor / catalog / gpu
 # Chạy: pyinstaller packaging/ImageFinder.spec --noconfirm   (từ thư mục gốc repo)
 
 import glob
@@ -26,6 +26,12 @@ hiddenimports = [
     "imagefinder.server",
     "imagefinder.updater",
     "imagefinder.legacy",
+    "onnx",  # torch.onnx.export cần, chỉ nạp bên trong hàm
+    "imagefinder.gpu",
+    "imagefinder.gpu.worker",
+    "imagefinder.gpu.client",
+    "imagefinder.gpu.accel",
+    "imagefinder.autoindex",
     "imagefinder.catalog",
     "imagefinder.catalog.filetypes",
     "imagefinder.catalog.store",
@@ -71,7 +77,7 @@ if os.path.exists(_clients):
     datas.append((_clients, "."))
 
 for pkg in ("faiss", "torchvision", "open_clip", "ultralytics", "webview", "pythonnet", "clr_loader",
-            "transformers", "sentencepiece"):
+            "transformers", "sentencepiece", "onnxruntime"):
     try:
         d, b, h = collect_all(pkg)
         datas += d
@@ -83,7 +89,7 @@ for pkg in ("faiss", "torchvision", "open_clip", "ultralytics", "webview", "pyth
 for pkg in ("fastapi", "uvicorn", "httpx", "python-multipart", "open_clip_torch", "ultralytics",
             "torch", "torchvision", "safetensors", "huggingface_hub", "tqdm", "regex", "requests",
             "packaging", "filelock", "numpy", "tokenizers", "timm", "ftfy", "transformers",
-            "sentencepiece", "pywebview"):
+            "sentencepiece", "pywebview", "onnxruntime-directml"):
     try:
         datas += copy_metadata(pkg)
     except Exception:

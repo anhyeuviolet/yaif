@@ -144,7 +144,10 @@ Yêu cầu **Python 3.11+** (cài chế độ *Install for me only* là đủ, k
 
 Khi chạy từ source, file cấu hình `imagefinder_config.ini` và `index/` nằm ngay trong thư mục repo để giữ tương thích hoàn toàn với bản portable cũ.
 
-#### Tăng tốc GPU (NVIDIA CUDA)
+#### Tăng tốc bằng card đồ hoạ (tự động)
+Không phải cài gì thêm: ở chế độ **Tự động**, khi index từ 64 ảnh trở lên app thử card rời có sẵn qua DirectML (NVIDIA, AMD, Intel Arc). Card chỉ được dùng nếu cho đúng kết quả như CPU và nhanh hơn rõ rệt. Card không hợp, treo hay gặp sự cố giữa chừng thì app tự chuyển sang CPU và làm tiếp, không mất ảnh nào. Lần đầu mất khoảng 20 giây chuẩn bị và 400 MB trong thư mục dữ liệu.
+
+#### Dùng CUDA (tuỳ chọn, chạy từ mã nguồn)
 ```bat
 .venv\Scripts\python.exe -m pip install --force-reinstall --index-url https://download.pytorch.org/whl/cu121 torch torchvision
 ```

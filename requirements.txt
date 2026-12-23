@@ -6,6 +6,9 @@ Pillow==11.0.0
 ImageHash==4.3.2
 numpy==2.1.2
 ultralytics==8.3.192
+# Dung card do hoa qua DirectML (khong can CUDA). Thieu thu vien nay app van chay bang CPU.
+onnxruntime-directml==1.24.4; platform_system == "Windows"
+onnx==1.24.0; platform_system == "Windows"
 pystray==0.19.5
 fastapi>=0.115.0
 uvicorn>=0.34.0

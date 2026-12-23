@@ -477,10 +477,11 @@
               <div class="field-group">
                 <label for="set-device">Thiết bị</label>
                 <select id="set-device" class="input">
-                  <option value="auto">Tự động (auto)</option>
-                  <option value="cpu">CPU</option>
+                  <option value="auto">Tự động: card đồ hoạ nếu hợp, không thì CPU</option>
+                  <option value="cpu">Chỉ dùng CPU</option>
                   <option value="cuda">GPU NVIDIA (CUDA)</option>
                 </select>
+                <button type="button" class="btn-link" id="btn-gpu-retry" title="App tự ngưng dùng card sau khi card gặp sự cố. Bấm để kiểm tra lại ở lần index tới.">Thử lại card</button>
               </div>
               <div class="field-group">
                 <label for="set-batch">Batch size</label>
@@ -549,7 +550,11 @@
               </label>
               <label class="checkbox">
                 <input type="checkbox" id="set-auto-index" />
-                <span>Tự động cập nhật index ảnh mới sau 1 phút</span>
+                <span>Cập nhật index ảnh mỗi khi khởi động cùng Windows (sau 1 phút)</span>
+              </label>
+              <label class="checkbox">
+                <input type="checkbox" id="set-auto-new" />
+                <span>Tự phân tích ảnh mới khi app đang mở (trong các nguồn đã index ít nhất một lần)</span>
               </label>
               <label class="checkbox">
                 <input type="checkbox" id="set-min-tray" />

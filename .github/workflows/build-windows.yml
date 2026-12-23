@@ -131,6 +131,9 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "doctor check failed" }
           & $w catalog --once --db "$env:RUNNER_TEMP\catalog\files.db" --root "$env:GITHUB_WORKSPACE\assets"
           if ($LASTEXITCODE -ne 0) { throw "catalog failed: $LASTEXITCODE" }
+          # Máy CI không có card: lệnh vẫn phải trả lời êm, và index ở trên đã chạy bằng CPU
+          $cards = & $w gpu --list
+          if ($LASTEXITCODE -ne 0 -or -not ($cards -match "@G ")) { throw "gpu --list failed: $LASTEXITCODE $cards" }
           # Kế thừa bản portable cũ: config cũ + index -> sao chép sang thư mục mới
           $old = "$env:RUNNER_TEMP\oldportable"
           New-Item -ItemType Directory -Force $old | Out-Null

@@ -10,7 +10,7 @@ import threading
 from pathlib import Path
 from typing import Callable, List, Optional
 
-from . import APP_NAME, paths
+from . import APP_NAME, CUDA_VISIBLE_AT_START, paths
 
 WORKER_EXE = "ImageFinderWorker.exe"
 
@@ -43,8 +43,11 @@ def worker_command(subcommand: str, args: List[str]) -> List[str]:
     return [str(py), "-X", "utf8", "-u", "-m", "imagefinder", subcommand, *args]
 
 
-def child_env() -> dict:
+def child_env(subcommand: str = "") -> dict:
     env = os.environ.copy()
+    env.pop("CUDA_VISIBLE_DEVICES", None)
+    if CUDA_VISIBLE_AT_START is not None and subcommand != "gpu":
+        env["CUDA_VISIBLE_DEVICES"] = CUDA_VISIBLE_AT_START
     env["PYTHONIOENCODING"] = "utf-8"
     env["PYTHONUTF8"] = "1"
     env["PYTHONUNBUFFERED"] = "1"
@@ -58,7 +61,7 @@ def spawn(subcommand: str, args: List[str], stdin: bool = False) -> subprocess.P
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
         stdin=subprocess.PIPE if stdin else subprocess.DEVNULL,
-        env=child_env(),
+        env=child_env(subcommand),
         **hidden_popen_kwargs(),
     )
 

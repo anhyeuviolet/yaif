@@ -48,6 +48,9 @@ from .imaging import (ALLOWED_EXTS, MAX_SIDE_FOR_EMB, load_image, long_path, nor
 
 Log = Callable[[str], None]
 SMB_SCAN_WORKERS = 16  # số thư mục được liệt kê cùng lúc trên ổ mạng
+TWO_PASS_MIN = 256  # từ chừng này ảnh thì làm hai lượt; ít hơn thì đọc mỗi ảnh một lần cho gọn
+# Cỡ ảnh ở lượt đầu: đọc nhanh gấp 3 lần cỡ 1280, vector gần như trùng (cos trung vị 0,998; cỡ 448 là 0,994)
+FIRST_PASS_SIDE = 640
 
 
 def emit(event: str, *args) -> None:
@@ -377,9 +380,11 @@ class _Loaded:
 
 def run_indexing(roots: Sequence[str], out: Path, opts: Options, embedder,
                  detector_factory: Optional[Callable[[], object]] = None,
-                 stop: Optional[threading.Event] = None, log: Log = log) -> dict:
+                 stop: Optional[threading.Event] = None, log: Log = log,
+                 accelerate: Optional[Callable[[int, object, object], None]] = None) -> dict:
     """Chạy index (v3 Sharded + Machine-Segmented). embedder cần: preprocess(img)->tensor,
-    embed_tensors(list)->ndarray. detector_factory() -> đối tượng có detect(list_img)->list[list[box]]."""
+    embed_tensors(list)->ndarray. detector_factory() -> đối tượng có detect(list_img)->list[list[box]].
+    accelerate(số ảnh, embedder, detector hoặc None): gọi trước mỗi lượt để gắn card đồ hoạ nếu có."""
     import imagehash
     import numpy as np
 
@@ -419,7 +424,8 @@ def run_indexing(roots: Sequence[str], out: Path, opts: Options, embedder,
     out = Path(out)
     mid = get_machine_id()
     stats = {"scanned": 0, "global_added": 0, "objects_added": 0, "images_done": 0,
-             "errors": 0, "offline": 0, "stopped": False}
+             "errors": 0, "offline": 0, "stopped": False,
+             "roots_ok": []}  # nguồn đã làm trọn vẹn: đọc được, không ảnh nào còn nợ
 
     with IndexLock(out):
         emit("PHASE", "scan")
@@ -768,21 +774,32 @@ def run_indexing(roots: Sequence[str], out: Path, opts: Options, embedder,
             _commit_shards()
 
         todo = [k for k in scan.files if k in todo_g or k in todo_o]
-        total = len(todo)
-        emit("TOTAL", total)
-        if not total:
+        if not todo:
+            emit("TOTAL", 0)
             emit("PROGRESS", 0, 0)
             log("Index đã cập nhật, không có ảnh mới.")
+            stats["roots_ok"] = _finished_roots(root_entries, ok_root_keys, set())
             return stats
 
-        detector = None
-        if do_obj and todo_o:
-            detector = detector_factory() if detector_factory else None
-            if detector is None:
-                log("Không nạp được YOLO -> bỏ qua object index.")
-                todo_o = set()
+        # Nhận diện vật thể chiếm khoảng 2/3 thời gian. Nhiều ảnh thì làm vector toàn ảnh cho mọi ảnh
+        # trước, để tìm bằng hình và mô tả dùng được sớm, rồi mới tới vật thể. Ảnh trên mây luôn làm
+        # một lần ở lượt sau để khỏi tải hai lần.
+        first = [k for k in todo if k in todo_g and k not in scan.cloud]
+        if sum(1 for k in first if k in todo_o) >= TWO_PASS_MIN:
+            in_first = set(first)
+            passes = [(first, False), ([k for k in todo if k in todo_o or k not in in_first], True)]
+        else:
+            passes = [(todo, True)]
 
-        max_side = MAX_SIDE_FOR_EMB if todo_o else 448
+        detector = None
+        cur_objects = False  # lượt đang chạy có làm vật thể không
+        done_global: Set[str] = set()  # đã có vector toàn ảnh từ lượt trước
+        failed: Set[str] = set()
+        no_yolo = False
+
+        def wants_global(key: str) -> bool:
+            return key in todo_g and key not in done_global
+
         prep = embedder.preprocess
         net = _NetGuard(opts, log)
         cg = _CloudGuard(opts, log)
@@ -802,7 +819,7 @@ def run_indexing(roots: Sequence[str], out: Path, opts: Options, embedder,
                 data = cg.fetch(item.path, cf.item_ref, cloud_side)
                 img, _ = load_image(io.BytesIO(data), cloud_side)
                 item.img, item.orig = img, img.size
-                if key in todo_g:
+                if wants_global(key):
                     item.tensor = prep(img)
                     item.phash = str(imagehash.phash(img))
             except _ShareOffline:
@@ -822,9 +839,10 @@ def run_indexing(roots: Sequence[str], out: Path, opts: Options, embedder,
                 item.offline = True
                 return item
             try:
-                img, orig = net.read(p, share, lambda: load_image(p, max_side))
+                side = MAX_SIDE_FOR_EMB if cur_objects and key in todo_o else (FIRST_PASS_SIDE if len(passes) > 1 else 448)
+                img, orig = net.read(p, share, lambda: load_image(p, side))
                 item.img, item.orig = img, orig
-                if key in todo_g:
+                if wants_global(key):
                     item.tensor = prep(img)
                     item.phash = str(imagehash.phash(img))
             except _ShareOffline:
@@ -835,13 +853,13 @@ def run_indexing(roots: Sequence[str], out: Path, opts: Options, embedder,
 
         n_workers = opts.workers if opts.workers > 0 else max(2, min(8, (os.cpu_count() or 4) - 1))
         bs = max(1, opts.batch_size)
-        emit("PHASE", "index")
         t_start = time.time()
         last_commit = time.time()
         crop_tensors: List = []
         crop_recs: List[dict] = []
         crop_shards: List[Path] = []
-        done = 0
+        offline_paths: Set[str] = set()
+        seen_paths: Set[str] = set()
 
         def flush_crops(force: bool = False) -> None:
             nonlocal crop_tensors, crop_recs, crop_shards
@@ -858,100 +876,129 @@ def run_indexing(roots: Sequence[str], out: Path, opts: Options, embedder,
                 flush_crops(force=True)
             _commit_shards()
 
-        batches = [todo[i:i + bs] for i in range(0, total, bs)]
-        with ThreadPoolExecutor(max_workers=n_workers, thread_name_prefix="imgload") as pool:
-            nxt = [pool.submit(load, k) for k in batches[0]] if batches else []
-            for bi in range(len(batches)):
-                if stop.is_set():
-                    break
-                items = [f.result() for f in nxt]
-                nxt = [pool.submit(load, k) for k in batches[bi + 1]] if bi + 1 < len(batches) else []
-
-                ok = [it for it in items if not it.error and not it.offline]
-                for it in items:
-                    if it.error:
-                        stats["errors"] += 1
-                        log(f"Bỏ qua {it.path}: {it.error}")
-                n_offline = sum(1 for it in items if it.offline)
-                stats["offline"] += n_offline
-
-                # ---- global ----
-                g_items = [it for it in ok if it.tensor is not None]
-                if g_items and do_global:
-                    vecs = embedder.embed_tensors([it.tensor for it in g_items])
-                    for idx_g, it in enumerate(g_items):
-                        fk = path_key(it.path)
-                        finfo = file_meta_map.get(fk)
-                        if finfo is None:
-                            continue
-                        sd_g, _rid_g, rp_g, _rk_g = finfo
-                        pending_g_vecs.setdefault(sd_g, []).append(vecs[idx_g:idx_g + 1])
-                        pending_g_recs.setdefault(sd_g, []).append({
-                            "rel_path": rp_g,
-                            "path": it.path,
-                            "drive": canonical_drive(it.path),
-                            "phash": it.phash,
-                            "mtime": it.mtime,
-                            "size": it.size,
-                            **it.extra,
-                        })
-
-                # ---- objects ----
-                o_items = [it for it in ok if path_key(it.path) in todo_o]
-                for j in range(0, len(o_items), max(1, opts.det_batch)):
+        for n_pass, (keys, cur_objects) in enumerate(passes):
+            keys = [k for k in keys if k not in failed]
+            if stop.is_set() or not keys:
+                continue
+            if cur_objects and todo_o and detector is None:
+                detector = detector_factory() if detector_factory else None
+                if detector is None:
+                    log("Không nạp được YOLO -> bỏ qua object index.")
+                    no_yolo = True
+                    todo_o = set()
+                    keys = [k for k in keys if wants_global(k)]
+                    if not keys:
+                        continue
+            if len(passes) > 1:
+                log(f"Lượt {n_pass + 1}/2: " + (f"nhận diện vật thể trong {len(keys)} ảnh" if cur_objects
+                    else f"{len(keys)} ảnh. Xong lượt này là tìm được bằng hình và mô tả"))
+            if accelerate is not None:
+                accelerate(len(keys), embedder, detector if cur_objects else None)
+            total, done = len(keys), 0
+            emit("PHASE", "index" if len(passes) == 1 else ("index_objects" if cur_objects else "index_global"))
+            emit("TOTAL", total)
+            t_pass = time.time()
+            batches = [keys[i:i + bs] for i in range(0, total, bs)]
+            with ThreadPoolExecutor(max_workers=n_workers, thread_name_prefix="imgload") as pool:
+                nxt = [pool.submit(load, k) for k in batches[0]] if batches else []
+                for bi in range(len(batches)):
                     if stop.is_set():
                         break
-                    sub = o_items[j:j + opts.det_batch]
-                    try:
-                        dets = detector.detect([it.img for it in sub])
-                    except Exception as e:
-                        log(f"Lỗi YOLO: {e}")
-                        dets = [None] * len(sub)
-                    for it, boxes in zip(sub, dets):
-                        if boxes is None:
-                            continue
-                        fk = path_key(it.path)
-                        finfo = file_meta_map.get(fk)
-                        if finfo is None:
-                            continue
-                        sd_o, _rid_o, rp_o, _rk_o = finfo
-                        n = _add_crops(
-                            it, boxes, opts.min_box_ratio, prep,
-                            crop_tensors, crop_recs, crop_shards, sd_o, rp_o,
-                        )
-                        pending_proc.setdefault(sd_o, []).append({
-                            "rel_path": rp_o,
-                            "path": it.path,
-                            "mtime": it.mtime,
-                            "size": it.size,
-                            "n": n,
-                        })
-                    flush_crops()
+                    items = [f.result() for f in nxt]
+                    nxt = [pool.submit(load, k) for k in batches[bi + 1]] if bi + 1 < len(batches) else []
 
-                for it in items:
-                    it.img = it.tensor = None
-                done += len(items)
-                stats["images_done"] = done
-                elapsed = time.time() - t_start
-                rate = done / elapsed if elapsed > 0 else 0
-                eta = int((total - done) / rate) if rate > 0 else -1
-                emit("PROGRESS", done, total, f"{rate:.1f}", eta)
+                    ok = [it for it in items if not it.error and not it.offline]
+                    for it in items:
+                        if it.error:
+                            stats["errors"] += 1
+                            failed.add(path_key(it.path))
+                            log(f"Bỏ qua {it.path}: {it.error}")
+                    n_offline = sum(1 for it in items if it.offline)
+                    offline_paths.update(it.path for it in items if it.offline)
+                    stats["offline"] = len(offline_paths)
 
-                pend = (
-                    sum(len(v) for v in pending_g_recs.values())
-                    + sum(len(v) for v in pending_o_recs.values())
-                    + sum(len(v) for v in pending_proc.values())
-                    + len(crop_recs)
-                )
-                if (pend >= opts.commit_every
-                        or (time.time() - last_commit >= opts.commit_seconds and pend >= 64)
-                        or (n_offline and pend)):
-                    commit()  # share / cloud vừa mất kết nối -> lưu ngay phần đã làm
-                embedder_cache = getattr(embedder, "empty_cache", None)
-                if embedder_cache and bi % 20 == 19:
-                    embedder_cache()
-            for f in nxt:
-                f.cancel()
+                    # ---- global ----
+                    g_items = [it for it in ok if it.tensor is not None]
+                    if g_items and do_global:
+                        vecs = embedder.embed_tensors([it.tensor for it in g_items])
+                        for idx_g, it in enumerate(g_items):
+                            fk = path_key(it.path)
+                            finfo = file_meta_map.get(fk)
+                            if finfo is None:
+                                continue
+                            sd_g, _rid_g, rp_g, _rk_g = finfo
+                            pending_g_vecs.setdefault(sd_g, []).append(vecs[idx_g:idx_g + 1])
+                            pending_g_recs.setdefault(sd_g, []).append({
+                                "rel_path": rp_g,
+                                "path": it.path,
+                                "drive": canonical_drive(it.path),
+                                "phash": it.phash,
+                                "mtime": it.mtime,
+                                "size": it.size,
+                                **it.extra,
+                            })
+
+                    # ---- objects ----
+                    o_items = [it for it in ok if cur_objects and path_key(it.path) in todo_o]
+                    for j in range(0, len(o_items), max(1, opts.det_batch)):
+                        if stop.is_set():
+                            break
+                        sub = o_items[j:j + opts.det_batch]
+                        try:
+                            dets = detector.detect([it.img for it in sub])
+                        except Exception as e:
+                            log(f"Lỗi YOLO: {e}")
+                            dets = [None] * len(sub)
+                        for it, boxes in zip(sub, dets):
+                            if boxes is None:
+                                continue
+                            fk = path_key(it.path)
+                            finfo = file_meta_map.get(fk)
+                            if finfo is None:
+                                continue
+                            sd_o, _rid_o, rp_o, _rk_o = finfo
+                            n = _add_crops(
+                                it, boxes, opts.min_box_ratio, prep,
+                                crop_tensors, crop_recs, crop_shards, sd_o, rp_o,
+                            )
+                            pending_proc.setdefault(sd_o, []).append({
+                                "rel_path": rp_o,
+                                "path": it.path,
+                                "mtime": it.mtime,
+                                "size": it.size,
+                                "n": n,
+                            })
+                        flush_crops()
+
+                    for it in items:
+                        it.img = it.tensor = None
+                    done += len(items)
+                    seen_paths.update(it.path for it in items)
+                    stats["images_done"] = len(seen_paths)
+                    elapsed = time.time() - t_pass
+                    rate = done / elapsed if elapsed > 0 else 0
+                    eta = int((total - done) / rate) if rate > 0 else -1
+                    emit("PROGRESS", done, total, f"{rate:.1f}", eta)
+
+                    pend = (
+                        sum(len(v) for v in pending_g_recs.values())
+                        + sum(len(v) for v in pending_o_recs.values())
+                        + sum(len(v) for v in pending_proc.values())
+                        + len(crop_recs)
+                    )
+                    if (pend >= opts.commit_every
+                            or (time.time() - last_commit >= opts.commit_seconds and pend >= 64)
+                            or (n_offline and pend)):
+                        commit()  # share / cloud vừa mất kết nối -> lưu ngay phần đã làm
+                    embedder_cache = getattr(embedder, "empty_cache", None)
+                    if embedder_cache and bi % 20 == 19:
+                        embedder_cache()
+                for f in nxt:
+                    f.cancel()
+
+            if not cur_objects:
+                commit()
+                done_global = set(keys)
 
         commit(final=True)
         for sd_c, (rid_c, _) in shard_scans.items():
@@ -962,6 +1009,9 @@ def run_indexing(roots: Sequence[str], out: Path, opts: Options, embedder,
                 compact_machine_segments(sd_c, "objects", mid, is_cloud_shard=is_cl_c, shard_root=rid_c.resolved_root)
 
         stats["stopped"] = stop.is_set()
+        if not stats["stopped"] and not no_yolo:
+            owing = {file_meta_map[k][0] for k in map(path_key, offline_paths) if k in file_meta_map}
+            stats["roots_ok"] = _finished_roots(root_entries, ok_root_keys, owing)
         log(f"Xong: +{stats['global_added']} ảnh (global), +{stats['objects_added']} vật thể, "
             f"{stats['errors']} lỗi, {time.time() - t_start:.0f}s")
         if stats["offline"]:
@@ -969,6 +1019,15 @@ def run_indexing(roots: Sequence[str], out: Path, opts: Options, embedder,
             log(f"{stats['offline']} ảnh trên ổ mạng / đám mây mất kết nối ({', '.join(where)}) "
                 "chưa được index — sẽ được xử lý ở lần cập nhật sau.")
         return stats
+
+
+def _finished_roots(entries, ok_keys: Set[str], owing: Set[Path]) -> List[str]:
+    out = []
+    for r, _rid, sd in entries:
+        k = path_key(strip_label(r) if is_cloud(r) else norm_path(r))
+        if k in ok_keys and sd not in owing:
+            out.append(r)
+    return out
 
 
 class _ShareOffline(Exception):
@@ -1244,10 +1303,41 @@ class _Lazy:
         self._factory = factory
         self._obj = None
 
-    def __getattr__(self, name):
+    def load(self):
         if self._obj is None:
             self._obj = self._factory()
-        return getattr(self._obj, name)
+        return self._obj
+
+    def __getattr__(self, name):
+        return getattr(self.load(), name)
+
+
+class _GpuSwitch:
+    """Gắn card đồ hoạ (DirectML) vào model cho từng lượt; không được thì để nguyên CPU."""
+
+    def __init__(self, background: bool, log: Log):
+        self.background, self.log = background, log
+        self.accel = None
+        self.gave_up = False
+
+    def __call__(self, n: int, embedder, detector) -> None:
+        from .gpu import accel
+
+        if self.gave_up or n < accel.MIN_IMAGES or embedder.device != "cpu":
+            return
+        self.close()
+        models = [embedder] + ([detector] if detector is not None and detector.accel_supported else [])
+        if isinstance(embedder, _Lazy):
+            models[0] = embedder.load()
+        self.accel = accel.setup(models, self.log, self.background)
+        self.gave_up = self.accel is None
+        for m in models:
+            m.accel = self.accel
+
+    def close(self) -> None:
+        if self.accel is not None:
+            self.accel.close()
+            self.accel = None
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -1265,6 +1355,7 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--no-prune", action="store_true", help="Không gỡ ảnh đã bị xoá khỏi index")
     ap.add_argument("--download-cloud", action="store_true",
                     help="Index cả file chỉ có trên mây (OneDrive...) — client sẽ tải chúng về máy")
+    ap.add_argument("--background", action="store_true", help="Chạy ưu tiên thấp để không làm chậm việc đang dùng")
     ap.add_argument("--net-workers", type=int, default=4, help="Số ảnh đọc đồng thời trên mỗi ổ mạng")
     ap.add_argument("--cloud-size", type=int, default=1024,
                     help="Cạnh dài (px) ảnh thu nhỏ tải từ Google Drive / OneDrive để index")
@@ -1281,6 +1372,10 @@ def main(argv: Optional[List[str]] = None) -> int:
     paths.setup_runtime_env()
     a = build_parser().parse_args(argv)
     stop = threading.Event()
+    if a.background and os.name == "nt":
+        from .catalog._win32 import lower_priority
+
+        lower_priority()
 
     from .models import ClipEmbedder, Detector, configure_threads
 
@@ -1306,7 +1401,13 @@ def main(argv: Optional[List[str]] = None) -> int:
                 log(f"Lỗi nạp YOLO: {e}")
                 return None
 
-        stats = run_indexing(a.root, Path(a.out).expanduser(), opts, embedder, make_detector, stop, log)
+        gpu = _GpuSwitch(a.background, log) if a.device == "auto" else None
+        try:
+            stats = run_indexing(a.root, Path(a.out).expanduser(), opts, embedder, make_detector, stop, log,
+                                 accelerate=gpu)
+        finally:
+            if gpu:
+                gpu.close()
     except KeyboardInterrupt:
         emit("STOPPED")
         return 0
@@ -1324,6 +1425,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         log(f"LỖI: {e}")
         emit("FAILED")
         return 1
+    print("@@ROOTS_OK " + json.dumps(stats.get("roots_ok") or []), flush=True)
     emit("STOPPED" if stats.get("stopped") else "DONE", stats["global_added"], stats["objects_added"])
     return 0
 
