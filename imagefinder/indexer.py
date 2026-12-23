@@ -32,7 +32,7 @@ import os
 import sys
 import threading
 import time
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable, Dict, Iterable, List, Optional, Sequence, Set, Tuple
@@ -47,6 +47,7 @@ from .imaging import (ALLOWED_EXTS, MAX_SIDE_FOR_EMB, load_image, long_path, nor
                       short_path)
 
 Log = Callable[[str], None]
+SMB_SCAN_WORKERS = 16  # số thư mục được liệt kê cùng lúc trên ổ mạng
 
 
 def emit(event: str, *args) -> None:
@@ -161,6 +162,58 @@ def _drop_synced_duplicates(res: ScanResult, log: Log) -> None:
         log(f"Bỏ qua {dropped} ảnh trên mây đã có bản đồng bộ trên máy.")
 
 
+def _list_image_dir(d: str, download_cloud: bool):
+    """(thư mục con theo thứ tự duyệt, [(đường dẫn, stat, chỉ-trên-mây)]) hoặc ném OSError."""
+    with os.scandir(long_path(d)) as it:
+        entries = list(it)
+    subdirs, files = [], []
+    for e in entries:
+        try:
+            if e.is_dir(follow_symlinks=False):
+                if not e.name.startswith(("$", ".")):
+                    subdirs.append(e.path)
+                continue
+            if os.path.splitext(e.name)[1].lower() not in ALLOWED_EXTS:
+                continue
+            st = e.stat()  # Windows: lấy từ kết quả liệt kê, không tốn I/O
+            p = norm_path(short_path(e.path))
+            files.append((p, int(st.st_mtime), int(st.st_size), not download_cloud and is_placeholder(st)))
+        except OSError:
+            continue
+    return sorted(subdirs), files
+
+
+def _scan_workers(root: str) -> int:
+    return SMB_SCAN_WORKERS if root.startswith("\\\\") else 1
+
+
+def _scan_root(root: str, res: ScanResult, stop: threading.Event, log: Log, download_cloud: bool) -> None:
+    """Duyệt một nguồn. Ổ mạng: đọc trước nhiều thư mục cùng lúc, vì mỗi thư mục tốn một lượt đi về.
+    Kết quả vẫn được ghi nhận theo đúng thứ tự duyệt tuần tự."""
+    workers = _scan_workers(root)
+    stack: List[Tuple[str, Optional[Future]]] = [(root, None)]
+    pool = ThreadPoolExecutor(workers, thread_name_prefix="scandir") if workers > 1 else None
+    try:
+        while stack and not stop.is_set():
+            d, fut = stack.pop()
+            try:
+                subdirs, files = fut.result() if fut else _list_image_dir(d, download_cloud)
+            except OSError as e:
+                res.failed_dirs.append(path_key(short_path(d)))
+                log(f"Không đọc được thư mục {short_path(d)}: {e}")
+                continue
+            for p, mtime, size, cloud_only in files:
+                if cloud_only:
+                    res.cloud_only.add(path_key(p))
+                else:
+                    res.files.setdefault(path_key(p), (p, mtime, size))
+            subs = [(x, pool.submit(_list_image_dir, x, download_cloud) if pool else None) for x in subdirs]
+            stack.extend(reversed(subs))
+    finally:
+        if pool:
+            pool.shutdown(wait=True, cancel_futures=True)
+
+
 def scan_images(roots: Iterable[str], stop: threading.Event, log: Log = log,
                 download_cloud: bool = False) -> ScanResult:
     res = ScanResult()
@@ -175,34 +228,7 @@ def scan_images(roots: Iterable[str], stop: threading.Event, log: Log = log,
             log(f"Bỏ qua (không truy cập được): {root}")
             continue
         res.ok_roots.append(path_key(root))
-        stack = [root]
-        while stack and not stop.is_set():
-            d = stack.pop()
-            try:
-                with os.scandir(long_path(d)) as it:
-                    entries = list(it)
-            except OSError as e:
-                res.failed_dirs.append(path_key(short_path(d)))
-                log(f"Không đọc được thư mục {short_path(d)}: {e}")
-                continue
-            subdirs = []
-            for e in entries:
-                try:
-                    if e.is_dir(follow_symlinks=False):
-                        if not e.name.startswith(("$", ".")):
-                            subdirs.append(e.path)
-                        continue
-                    if os.path.splitext(e.name)[1].lower() not in ALLOWED_EXTS:
-                        continue
-                    st = e.stat()  # Windows: lấy từ kết quả liệt kê, không tốn I/O
-                    p = norm_path(short_path(e.path))
-                    if not download_cloud and is_placeholder(st):
-                        res.cloud_only.add(path_key(p))
-                        continue
-                    res.files.setdefault(path_key(p), (p, int(st.st_mtime), int(st.st_size)))
-                except OSError:
-                    continue
-            stack.extend(sorted(subdirs, reverse=True))
+        _scan_root(root, res, stop, log, download_cloud)
     if res.cloud_only:
         log(f"Bỏ qua {len(res.cloud_only)} file chỉ có trên mây (chưa tải về máy). "
             "Bật “Cho phép tải file chỉ-trên-mây” nếu muốn index cả các file này.")

@@ -1,7 +1,7 @@
 # -*- mode: python ; coding: utf-8 -*-
 # PyInstaller spec — build 2 exe dùng chung thư viện:
 #   ImageFinder.exe        (GUI, không console)  -> desktop app (pywebview / App Mode + FastAPI)
-#   ImageFinderWorker.exe  (console, chạy ẩn)    -> index / search / doctor
+#   ImageFinderWorker.exe  (console, chạy ẩn)    -> index / search / doctor / catalog
 # Chạy: pyinstaller packaging/ImageFinder.spec --noconfirm   (từ thư mục gốc repo)
 
 import glob
@@ -26,6 +26,16 @@ hiddenimports = [
     "imagefinder.server",
     "imagefinder.updater",
     "imagefinder.legacy",
+    "imagefinder.catalog",
+    "imagefinder.catalog.filetypes",
+    "imagefinder.catalog.store",
+    "imagefinder.catalog.query",
+    "imagefinder.catalog.engine",
+    "imagefinder.catalog.scan",
+    "imagefinder.catalog.watch",
+    "imagefinder.catalog._win32",
+    "imagefinder.catalog.service",
+    "imagefinder.catalog.manager",
     "imagefinder.root_identity",
     "imagefinder.shard_store",
     "imagefinder.netdrive",

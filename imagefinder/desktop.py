@@ -303,7 +303,7 @@ class DesktopController:
         self._quitting.set()
         if self.app_state is not None:
             try:
-                self.app_state.jobs.shutdown()
+                self.app_state.shutdown()
             except Exception:
                 pass
         if self.server is not None:
@@ -339,6 +339,10 @@ def _startup_background(ctrl: DesktopController, autostarted: bool) -> None:
         if failed and ctrl.tray:
             ctrl.tray.notify("Không kết nối được ổ mạng: " + ", ".join(s for s, _ in failed))
 
+    # Danh mục tệp: chạy sau khi ổ mạng đã nối lại để khỏi báo mất kết nối oan.
+    if not ctrl._quitting.is_set():
+        state.catalog.start()
+
     # 2. Nhập bản portable cũ nếu installer có đánh dấu
     from .legacy import LegacyError, take_pending_marker, import_legacy
     pending = take_pending_marker()
@@ -347,7 +351,7 @@ def _startup_background(ctrl: DesktopController, autostarted: bool) -> None:
         try:
             info, _ = import_legacy(pending, cfg, copy=False, log=state.bus.log)
             state.engine.set_index_root(Path(cfg.index_directory), cfg.device)
-            state.bus.publish("state_changed", {})
+            state.roots_changed()
             if info.has_index:
                 state.jobs.start_doctor("check", Path(cfg.index_directory))
         except (LegacyError, OSError) as e:

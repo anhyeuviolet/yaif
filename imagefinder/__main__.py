@@ -4,6 +4,7 @@
     ImageFinderWorker.exe index  ...        -> tạo/cập nhật index
     ImageFinderWorker.exe search ...        -> web UI tìm kiếm
     ImageFinderWorker.exe doctor ...        -> kiểm tra/sửa index
+    ImageFinderWorker.exe catalog ...       -> danh mục tệp: quét và theo dõi thư mục (tìm theo tên)
     python -m imagefinder <lệnh> ...        -> tương tự khi chạy từ source
 """
 
@@ -13,7 +14,7 @@ import multiprocessing
 import sys
 from typing import List, Optional
 
-COMMANDS = ("launcher", "index", "search", "doctor")
+COMMANDS = ("launcher", "index", "search", "doctor", "catalog")
 
 
 def main(argv: Optional[List[str]] = None) -> int:
@@ -30,6 +31,8 @@ def main(argv: Optional[List[str]] = None) -> int:
         from .search_app import main as run
     elif cmd == "doctor":
         from .doctor import main as run
+    elif cmd == "catalog":
+        from .catalog.service import main as run
     else:
         from .launcher import main as run
     return int(run(rest) or 0)

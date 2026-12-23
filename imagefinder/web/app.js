@@ -62,6 +62,7 @@
   function switchTab(name) {
     $$(".nav-item").forEach((b) => b.classList.toggle("active", b.dataset.tab === name));
     $$(".tab-panel").forEach((p) => p.classList.toggle("active", p.id === `tab-${name}`));
+    document.dispatchEvent(new CustomEvent("yaif:tab", { detail: name }));
   }
 
   $$(".nav-item").forEach((b) => b.addEventListener("click", () => switchTab(b.dataset.tab)));
@@ -78,6 +79,7 @@
     const data = await api("/api/state");
     state.data = data;
     applyState(data);
+    if (window.YAIF.files) window.YAIF.files.applyCatalog(data.catalog);
   }
 
   function applyState(d) {
@@ -273,7 +275,7 @@
     const ul = $("#root-list");
     ul.innerHTML = "";
     if (!rootItems.length) {
-      ul.innerHTML = '<li class="root-empty">Chưa có thư mục ảnh nào. Hãy bấm “➕ Thêm thư mục…” hoặc chọn nhanh gợi ý bên dưới.</li>';
+      ul.innerHTML = '<li class="root-empty">Chưa có thư mục nào. Hãy bấm “➕ Thêm thư mục…” hoặc chọn nhanh gợi ý bên dưới.</li>';
     } else {
       for (const item of rootItems) {
         const li = document.createElement("li");
@@ -283,6 +285,35 @@
             : (item.kind === "smb" ? "🌐 SMB" : "📁 Local"));
         li.innerHTML = `<div class="root-info"><span class="root-badge">${badge}</span><span class="root-path"></span></div>`;
         li.querySelector(".root-path").textContent = item.display || item.raw;
+        const use = document.createElement("div");
+        use.className = "root-use";
+        for (const [key, label, tip] of [["images", "Ảnh", "Tạo index AI để tìm bằng hình và mô tả"], ["files", "Tệp", "Lập danh sách tên để tìm mọi loại tệp"]]) {
+          if (key === "files" && !item.files_supported) continue;
+          const lb = document.createElement("label");
+          lb.title = tip;
+          const cb = document.createElement("input");
+          cb.type = "checkbox";
+          cb.checked = Boolean(item[key]);
+          cb.addEventListener("change", async () => {
+            try {
+              await api("/api/roots/use", {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({ path: item.raw, images: item.images, files: item.files, [key]: cb.checked }),
+              });
+            } catch (e) { toast(e.message, "err"); }
+            await loadState();
+          });
+          lb.append(cb, ` ${label}`);
+          use.appendChild(lb);
+        }
+        if (item.files) {
+          const s = document.createElement("span");
+          s.className = "muted small";
+          s.dataset.rootStatus = item.raw;
+          use.appendChild(s);
+        }
+        li.appendChild(use);
         const btn = document.createElement("button");
         btn.className = "btn-ghost btn-xs";
         btn.textContent = "Gỡ";
@@ -508,6 +539,8 @@
     es.addEventListener("index_progress", (e) => updateJobUI(JSON.parse(e.data)));
     es.addEventListener("update_status", (e) => updateAutoUpdateUI(JSON.parse(e.data)));
     es.addEventListener("state_changed", () => loadState());
+    es.addEventListener("catalog_status", (e) => window.YAIF.files && window.YAIF.files.applyCatalog(JSON.parse(e.data)));
+    es.addEventListener("catalog_changed", () => window.YAIF.files && window.YAIF.files.catalogChanged());
     es.onerror = () => {
       es.close();
       setTimeout(connectSSE, 3000);
@@ -1136,6 +1169,7 @@
     $("#btn-insp-open").textContent = h.is_cloud ? `☁ Mở trên ${pname}` : "🖼 Mở ảnh";
     $("#btn-insp-folder").textContent = h.is_cloud ? "🌐 Mở thư mục Web" : "📂 Mở thư mục";
     $("#btn-insp-folder").disabled = false;
+    window.YAIF.files.nearImage(h);
   }
 
   $("#btn-close-inspector").addEventListener("click", () => $("#inspector").classList.add("hidden"));
@@ -1777,6 +1811,9 @@
     await navigator.clipboard.writeText($("#log-console").textContent);
     toast("Đã copy nhật ký.");
   });
+
+  // Dùng chung với files.js
+  window.YAIF = { api, toast, switchTab, loadState, state };
 
   // Boot
   loadState().catch((e) => toast(e.message, "err"));

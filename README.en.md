@@ -72,6 +72,16 @@
 </tr>
 </table>
 
+### Find files by name
+
+The **Tìm tệp** (Files) tab searches file and folder names across local drives and NAS shares as you type. Selecting an image in the image search also lists the other files in its folder: drawings, 3D models, quotes.
+
+- **Enabled by default:** PDF, Office, AutoCAD / Revit / Navisworks / IFC, 3D (3ds Max, SketchUp, Rhino, Blender, FBX, STEP, SolidWorks, Inventor...), images and graphics (PSD, AI, SVG, EXR...). Other types (CNC, archives, video...) are scanned only when you turn them on.
+- **Accent-insensitive, any word order.** Syntax: `"exact phrase"`, `*.dwg`, `a|b`, `!exclude`, `ext:max;skp`, `size:>10mb`, `dm:thisweek`, `path:client`, `folder:sofa`.
+- **Stays current:** uses Windows change notifications, and re-checks on start, on reconnect and every 6 hours. If the network drops, the last known list is kept.
+- **Light and private:** reads names, sizes and dates only, never file contents, and writes nothing to the share. The list lives in `<data dir>\catalog` on your PC and can be deleted at any time.
+- **Per source:** each source can be used for **images** (AI index), **files** (names), or both.
+
 ---
 
 ## Architecture Overview

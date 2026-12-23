@@ -187,6 +187,27 @@ begin
   DeleteFile(OutFile);
 end;
 
+{ Worker đang index / bảo trì? Tiến trình "catalog" (danh mục tệp) chạy suốt khi app mở, dừng lúc nào
+  cũng an toàn nên không tính. Không hỏi được WMI thì coi như đang bận. }
+function IsWorkerBusy(): Boolean;
+var
+  WbemLocator, WMIService, WbemObjectSet: Variant;
+begin
+  Result := False;
+  if not IsProcessRunning('{#WorkerExe}') then
+    Exit;
+  try
+    WbemLocator := CreateOleObject('WbemScripting.SWbemLocator');
+    WMIService := WbemLocator.ConnectServer('localhost', 'root\CIMV2');
+    WbemObjectSet := WMIService.ExecQuery('SELECT ProcessId FROM Win32_Process WHERE Name="{#WorkerExe}"' +
+      ' AND (CommandLine IS NULL OR NOT CommandLine LIKE "%{#WorkerExe}% catalog --%")');
+    Result := WbemObjectSet.Count > 0;
+  except
+    Log('Cannot read worker command line, assuming it is busy');
+    Result := True;
+  end;
+end;
+
 function SignalAppQuitEvent(): Boolean;
 var
   User, EvName: String;
@@ -341,7 +362,7 @@ begin
   Result := '';
 
   { 1. Không bao giờ cài đè hoặc kill khi tiến trình index/bảo trì đang chạy. }
-  while IsProcessRunning('{#WorkerExe}') do
+  while IsWorkerBusy() do
   begin
     Log('Worker process is running: {#WorkerExe}');
     if WizardSilent then
@@ -365,7 +386,7 @@ begin
       WaitForProcessExit('{#AppExe}', 6000);
 
     { Kiểm tra lại worker phòng trường hợp auto-index vừa kịp khởi chạy. }
-    if IsProcessRunning('{#WorkerExe}') then
+    if IsWorkerBusy() then
     begin
       Result := CustomMessage('WorkerRunningAbort');
       Exit;
@@ -382,7 +403,7 @@ begin
     { Nếu vẫn còn chạy (ví dụ bản cũ chặn WM_CLOSE để ẩn tray) và chắc chắn không có worker -> đóng cưỡng bức. }
     if IsProcessRunning('{#AppExe}') then
     begin
-      if IsProcessRunning('{#WorkerExe}') then
+      if IsWorkerBusy() then
       begin
         Result := CustomMessage('WorkerRunningAbort');
         Exit;
@@ -398,6 +419,20 @@ begin
       Exit;
     end;
     Sleep(250);
+  end;
+
+  { 3. App đã thoát: tiến trình danh mục tệp tự dừng theo. Kẹt (vd NAS treo) thì tắt hẳn, kho của nó chịu được. }
+  if IsProcessRunning('{#WorkerExe}') and not IsWorkerBusy() then
+  begin
+    WaitForProcessExit('{#WorkerExe}', 5000);
+    if IsProcessRunning('{#WorkerExe}') and not IsWorkerBusy() then
+    begin
+      Log('Force closing idle catalog worker');
+      Exec(ExpandConstant('{sys}\taskkill.exe'), '/F /T /IM {#WorkerExe}', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+      WaitForProcessExit('{#WorkerExe}', 3000);
+    end;
+    if IsProcessRunning('{#WorkerExe}') then
+      Result := CustomMessage('WorkerRunningAbort');
   end;
 end;
 

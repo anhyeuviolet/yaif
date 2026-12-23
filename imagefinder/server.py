@@ -24,8 +24,10 @@ from fastapi.staticfiles import StaticFiles
 from PIL import Image
 
 from . import APP_DISPLAY_NAME, __version__, autostart, netdrive, paths
+from .catalog.manager import CatalogManager
+from .catalog.query import QueryError
 from .cloud import CloudError, CloudURI, is_cloud, registry, root_uri
-from .config import Config
+from .config import DEFAULTS, Config
 from .imaging import long_path
 from .launcher import nested_cloud_root, root_display, same_root
 from .models import MODEL_PRESETS, YOLO_PRESETS
@@ -385,8 +387,18 @@ class AppState:
         self.engine = engine or SearchEngine(idx, self.cfg.device, log=self.bus.log)
         self.thumbs = ThumbCache(max_bytes=self.cfg.thumb_cache_mb * 1024 * 1024)
         self.jobs = JobState(self.bus, self.reload_engine, on_notify=on_notify)
+        self.catalog = CatalogManager(self.cfg, self.bus)
+        self.engine.file_exists_hint = self.catalog.known_file
         quit_cb = getattr(window_controller, "quit_app", None)
         self.updater = UpdateManager(bus=self.bus, on_quit=quit_cb)
+
+    def roots_changed(self) -> None:
+        self.catalog.sync()
+        self.bus.publish("state_changed", {})
+
+    def shutdown(self) -> None:
+        self.catalog.stop()
+        self.jobs.shutdown()
 
     def reload_engine(self) -> None:
         try:
@@ -399,7 +411,7 @@ class AppState:
         eng = self.engine.status()
         auto = autostart.status()
         root_items = []
-        for r in c.image_roots:
+        for r in c.all_roots:
             kind = "local"
             if is_cloud(r):
                 try:
@@ -408,7 +420,11 @@ class AppState:
                     kind = "cloud"
             elif r.startswith("\\\\"):
                 kind = "smb"
-            root_items.append({"raw": r, "display": root_display(r), "kind": kind})
+            root_items.append({
+                "raw": r, "display": root_display(r), "kind": kind,
+                "images": r in c.image_roots, "files": r in c.catalog_roots,
+                "files_supported": not is_cloud(r),
+            })
 
         return {
             "version": __version__,
@@ -423,6 +439,7 @@ class AppState:
             "update": self.updater.snapshot(),
             "cache": self.thumbs.stats(),
             "cloud": _cloud_status_payload(c),
+            "catalog": self.catalog.payload(),
             "logs": self.bus.recent_logs()[-200:],
             "config": {
                 "image_roots": c.image_roots,
@@ -708,7 +725,11 @@ def create_app(cfg: Optional[Config] = None, index_dir: Optional[Path] = None,
     # ------------------------------------------------------------------ Actions & Dialogs
     @app.post("/api/action/open-file")
     def act_open_file(body: dict):
-        return {"message": open_file(body.get("path", ""), state.engine.cloud_links)}
+        path = str(body.get("path") or "")
+        refuse = state.catalog.open_refusal(path)
+        if refuse:
+            raise HTTPException(403, refuse)
+        return {"message": open_file(path, state.engine.cloud_links)}
 
     @app.post("/api/action/open-folder")
     def act_open_folder(body: dict):
@@ -812,12 +833,10 @@ def create_app(cfg: Optional[Config] = None, index_dir: Optional[Path] = None,
                 if new_prefix and _index_mentions_drive(Path(state.cfg.index_directory), letter):
                     remap_suggested = {"from": letter + "\\", "to": new_prefix}
                 d = unc
-            roots = state.cfg.image_roots
-            if d not in roots:
-                state.cfg.image_roots = roots + [d]
+            state.cfg.add_root(d, bool(body.get("images", True)), bool(body.get("files", True)))
         state.cfg.add_recent_scan_path(d)
         state.cfg.save()
-        state.bus.publish("state_changed", {})
+        state.roots_changed()
         return {
             "path": d,
             "image_roots": state.cfg.image_roots,
@@ -828,10 +847,74 @@ def create_app(cfg: Optional[Config] = None, index_dir: Optional[Path] = None,
     @app.post("/api/roots/remove")
     def remove_root(body: dict):
         target = body.get("path") or ""
-        state.cfg.image_roots = [r for r in state.cfg.image_roots if not same_root(r, target)]
+        for r in state.cfg.all_roots:
+            if same_root(r, target):
+                state.cfg.set_root_use(r, False, False)
         state.cfg.save()
-        state.bus.publish("state_changed", {})
+        state.roots_changed()
         return {"image_roots": state.cfg.image_roots}
+
+    @app.post("/api/roots/use")
+    def set_root_use(body: dict):
+        """Nguồn dùng để tìm ảnh, tìm tệp, hoặc cả hai."""
+        target = body.get("path") or ""
+        images, files = bool(body.get("images")), bool(body.get("files"))
+        root = next((r for r in state.cfg.all_roots if same_root(r, target)), None)
+        if root is None:
+            raise HTTPException(404, "Không có nguồn này trong danh sách.")
+        if files and is_cloud(root):
+            raise HTTPException(400, "Tìm tệp chưa hỗ trợ nguồn đám mây qua API.")
+        if not images and not files:
+            raise HTTPException(400, "Nguồn phải dùng cho ít nhất một việc. Không cần nữa thì bấm Gỡ.")
+        state.cfg.set_root_use(root, images, files)
+        state.cfg.save()
+        state.roots_changed()
+        return {"ok": True}
+
+    # ------------------------------------------------------------------ Danh mục tệp (tìm theo tên)
+    async def _in_thread(fn):
+        return await asyncio.get_running_loop().run_in_executor(None, fn)
+
+    @app.get("/api/files/search")
+    async def files_search(q: str = Query("", max_length=500), sort: str = Query("mtime"), desc: bool = Query(True),
+                           limit: int = Query(200, ge=1, le=1000), offset: int = Query(0, ge=0),
+                           scope: str = Query("")):
+        try:
+            return await _in_thread(lambda: state.catalog.search(q, sort, desc, limit, offset, scope))
+        except QueryError as e:
+            raise HTTPException(400, str(e))
+
+    @app.get("/api/files/siblings")
+    async def files_siblings(path: str = Query(""), folder: str = Query(""), recursive: bool = Query(False)):
+        if is_cloud(path) or is_cloud(folder):
+            raise HTTPException(400, "Chưa hỗ trợ nguồn đám mây.")
+        res = await _in_thread(lambda: state.catalog.siblings(path, folder, recursive))
+        if res is None:
+            raise HTTPException(404, "Thư mục nằm ngoài các nguồn đã thêm hoặc không đọc được.")
+        return res
+
+    @app.post("/api/files/groups")
+    def files_groups(body: dict):
+        c = state.cfg
+        if isinstance(body.get("groups"), list):
+            c.catalog_groups = [str(g) for g in body["groups"]]
+        if isinstance(body.get("custom_exts"), list):
+            c.catalog_custom_exts = [str(e) for e in body["custom_exts"]]
+        c.save()
+        state.roots_changed()
+        return state.catalog.payload()
+
+    @app.post("/api/files/enable")
+    def files_enable(body: dict):
+        state.cfg.catalog_enabled = bool(body.get("enabled"))
+        state.cfg.save()
+        state.roots_changed()
+        return state.catalog.payload()
+
+    @app.post("/api/files/rescan")
+    def files_rescan(body: Optional[dict] = None):
+        state.catalog.rescan((body or {}).get("path") or "")
+        return {"ok": True}
 
     @app.get("/api/cloud/local")
     async def list_local_clouds():
@@ -871,11 +954,11 @@ def create_app(cfg: Optional[Config] = None, index_dir: Optional[Path] = None,
             return candidates
 
         candidates = await asyncio.get_running_loop().run_in_executor(None, detect)
-        existing = {norm_key(r) for r in state.cfg.image_roots if not is_cloud(r)}
+        existing = {norm_key(r) for r in state.cfg.all_roots if not is_cloud(r)}
         items = []
         for c in candidates:
             added = norm_key(c["path"]) in existing or any(
-                same_root(r, c["path"]) for r in state.cfg.image_roots
+                same_root(r, c["path"]) for r in state.cfg.all_roots
             )
             items.append({**c, "already_added": added})
         return {"items": items}
@@ -919,12 +1002,12 @@ def create_app(cfg: Optional[Config] = None, index_dir: Optional[Path] = None,
         except OSError as e:
             raise HTTPException(400, str(e))
         state.cfg.add_network_share(share)
-        if add_to_roots and folder not in state.cfg.image_roots:
-            state.cfg.image_roots = state.cfg.image_roots + [folder]
+        if add_to_roots:
+            state.cfg.add_root(folder)
             state.cfg.add_recent_scan_path(folder)
         state.cfg.save()
         state.bus.log(f"✔ Đã kết nối ổ mạng {folder}")
-        state.bus.publish("state_changed", {})
+        state.roots_changed()
         return {"share": share, "folder": folder}
 
     @app.delete("/api/network/share")
@@ -1111,13 +1194,14 @@ def create_app(cfg: Optional[Config] = None, index_dir: Optional[Path] = None,
         if add_to_roots:
             cand = rid.configured_root
             if not any(same_root(r, cand) for r in state.cfg.image_roots):
-                state.cfg.image_roots = state.cfg.image_roots + [cand]
+                known = cand in state.cfg.file_only_roots
+                state.cfg.set_root_use(cand, True, known or not is_cloud(cand))
                 state.cfg.add_recent_scan_path(cand)
                 state.cfg.save()
 
         state.reload_engine()
         state.bus.log(f"🔗 Đã gắn shard {shard_id} → {rid.resolved_root}")
-        state.bus.publish("state_changed", {})
+        state.roots_changed()
         return {"ok": True, "shard_id": shard_id, "resolved_root": rid.resolved_root}
 
     @app.delete("/api/shards/{shard_id}")
@@ -1212,7 +1296,7 @@ def create_app(cfg: Optional[Config] = None, index_dir: Optional[Path] = None,
         except (LegacyError, OSError) as e:
             raise HTTPException(400, str(e))
         state.engine.set_index_root(Path(state.cfg.index_directory), state.cfg.device)
-        state.bus.publish("state_changed", {})
+        state.roots_changed()
         return {"ok": True, "index_dir": str(target), "has_index": info.has_index}
 
     # ------------------------------------------------------------------ Settings / Cache / Autostart / Logs
@@ -1283,8 +1367,11 @@ def create_app(cfg: Optional[Config] = None, index_dir: Optional[Path] = None,
                 "microsoft_tenant", "microsoft_scopes",
             )},
         )
+        catalog = {k: c.get_catalog(k) for k in DEFAULTS["CATALOG"]}
         c.reset_to_defaults()
         c.image_roots, c.index_directory = keep[0], keep[1]
+        for k, v in catalog.items():
+            c.set_catalog(k, v)
         for s in keep[2]:
             c.add_network_share(s)
         for k, v in keep[3].items():
@@ -1426,6 +1513,7 @@ def run_standalone(index_root: Path, device: str = "auto", topk: int = 24,
         return 3
     url = f"http://127.0.0.1:{port}"
     print(f"@@READY {url}", flush=True)
+    app.state.app_state.catalog.start()
     if open_browser:
         webbrowser.open(url)
     try:

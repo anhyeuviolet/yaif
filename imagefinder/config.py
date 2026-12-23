@@ -80,6 +80,17 @@ DEFAULTS: Dict[str, Dict[str, str]] = {
         "index_image_size": "1024",  # cạnh dài ảnh tải về khi index ảnh trên mây
         "thumb_cache_mb": "512",  # giới hạn cache ảnh xem trước
     },
+    "CATALOG": {
+        # Danh mục tệp (tìm theo tên). Nguồn trong SCAN.image_roots mặc định dùng cho cả hai;
+        # hai khoá dưới ghi phần khác mặc định, nên bản cũ hơn đọc INI này vẫn chạy đúng.
+        "enabled": "true",
+        "groups": "",  # rỗng = các nhóm bật sẵn (catalog/filetypes.py); "-" = tắt hết
+        "custom_exts": "",
+        "file_only_roots": "",  # chỉ tìm tệp, không index ảnh
+        "image_only_roots": "",  # chỉ index ảnh, không đưa vào danh mục tệp
+        "workers": "16",
+        "reconcile_hours": "6",
+    },
 }
 
 SCAN_MODES = ("global", "object", "both")
@@ -392,6 +403,98 @@ class Config:
     @thumb_cache_mb.setter
     def thumb_cache_mb(self, v: int) -> None:
         self.set_cloud("thumb_cache_mb", max(16, min(10240, int(v))))
+
+    # ---------------- CATALOG ----------------
+    def get_catalog(self, key: str) -> str:
+        return self._get("CATALOG", key)
+
+    def set_catalog(self, key: str, value: Any) -> None:
+        if not self.cp.has_section("CATALOG"):
+            self.cp.add_section("CATALOG")
+        self._set("CATALOG", key, value)
+
+    @property
+    def catalog_enabled(self) -> bool:
+        return self._bool("CATALOG", "enabled")
+
+    @catalog_enabled.setter
+    def catalog_enabled(self, v: bool) -> None:
+        self.set_catalog("enabled", bool(v))
+
+    @property
+    def catalog_groups(self) -> List[str]:
+        from .catalog.filetypes import DEFAULT_GROUPS, clean_groups
+
+        raw = self._get("CATALOG", "groups").strip()
+        return clean_groups(raw.split("|")) if raw else list(DEFAULT_GROUPS)
+
+    @catalog_groups.setter
+    def catalog_groups(self, v: List[str]) -> None:
+        from .catalog.filetypes import DEFAULT_GROUPS, clean_groups
+
+        ids = clean_groups(v)
+        self.set_catalog("groups", "" if ids == list(DEFAULT_GROUPS) else ("|".join(ids) or "-"))
+
+    @property
+    def catalog_custom_exts(self) -> List[str]:
+        from .catalog.filetypes import clean_exts
+
+        return clean_exts([self._get("CATALOG", "custom_exts")])
+
+    @catalog_custom_exts.setter
+    def catalog_custom_exts(self, v: List[str]) -> None:
+        from .catalog.filetypes import clean_exts
+
+        self.set_catalog("custom_exts", "|".join(clean_exts(v)))
+
+    @property
+    def catalog_workers(self) -> int:
+        return self._int("CATALOG", "workers", 1, 64)
+
+    @property
+    def catalog_reconcile_hours(self) -> float:
+        return self._float("CATALOG", "reconcile_hours", 0.0, 168.0)
+
+    @property
+    def file_only_roots(self) -> List[str]:
+        return self._split(self._get("CATALOG", "file_only_roots"))
+
+    @property
+    def image_only_roots(self) -> List[str]:
+        return self._split(self._get("CATALOG", "image_only_roots"))
+
+    @property
+    def all_roots(self) -> List[str]:
+        """Mọi nguồn đã thêm, dùng cho ảnh hay cho tệp."""
+        return list(dict.fromkeys(self.image_roots + self.file_only_roots))
+
+    @property
+    def catalog_roots(self) -> List[str]:
+        """Nguồn dùng cho danh mục tệp: ổ máy và SMB (nguồn đám mây qua API không có)."""
+        skip = set(self.image_only_roots)
+        return [r for r in self.all_roots if r not in skip and "://" not in r]
+
+    def add_root(self, root: str, images: bool = True, files: bool = True) -> None:
+        """Thêm nguồn; nguồn đã có thì chỉ bật thêm công dụng được yêu cầu."""
+        known = root in self.all_roots
+        self.set_root_use(root, images or (known and root in self.image_roots),
+                          files or (known and root in self.catalog_roots))
+
+    def set_root_use(self, root: str, images: bool, files: bool) -> None:
+        """Nguồn ``root`` dùng để tìm ảnh / tìm tệp. Cả hai đều tắt = gỡ nguồn."""
+        img = [r for r in self.image_roots if r != root]
+        fo = [r for r in self.file_only_roots if r != root]
+        io = [r for r in self.image_only_roots if r != root]
+        if images:
+            # Giữ nguyên thứ tự khi nguồn đã có sẵn.
+            img = self.image_roots if root in self.image_roots else img + [root]
+            if not files:
+                io.append(root)
+        elif files:
+            fo.append(root)
+        self.image_roots = img
+        self.set_catalog("file_only_roots", "|".join(dict.fromkeys(fo)))
+        self.set_catalog("image_only_roots", "|".join(dict.fromkeys(io)))
 
     # ---------------- RECENT ----------------
     @property

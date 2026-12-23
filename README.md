@@ -72,6 +72,16 @@
 </tr>
 </table>
 
+### Tìm tệp theo tên
+
+Tab **Tìm tệp** tìm mọi tệp liên quan theo tên tệp và tên thư mục, trên ổ máy lẫn NAS, ra kết quả trong lúc gõ. Bấm một ảnh ở tab **Tìm ảnh** thì cột phải hiện luôn các tệp cùng thư mục: bản vẽ, mô hình 3D, báo giá.
+
+- **Loại tệp bật sẵn:** PDF, Office, AutoCAD / Revit / Navisworks / IFC, 3D (3ds Max, SketchUp, Rhino, Blender, FBX, STEP, SolidWorks, Inventor...), ảnh và đồ hoạ (PSD, AI, SVG, EXR...). Các loại khác (CNC, tệp nén, video...) chỉ được quét khi bạn bật.
+- **Không cần dấu, thứ tự từ tuỳ ý:** `phong khach 1234`. Cú pháp: `"đúng cụm"`, `*.dwg`, `a|b`, `!loại trừ`, `ext:max;skp`, `size:>10mb`, `dm:thisweek`, `path:khách`, `folder:sofa`.
+- **Tự cập nhật:** theo dõi thư mục bằng thông báo của Windows, quét đối soát khi mở app, khi có mạng lại và mỗi 6 giờ. Mất mạng thì giữ danh sách cũ.
+- **Nhẹ và riêng tư:** chỉ đọc tên, kích thước, ngày sửa; không mở nội dung, không ghi gì lên NAS. Danh sách nằm ở `<thư mục dữ liệu>\catalog` trên máy bạn, xoá đi lúc nào cũng được.
+- **Chọn theo nguồn:** ở *Thư viện & Nguồn*, mỗi nguồn dùng cho **Ảnh** (index AI), **Tệp** (tìm tên), hoặc cả hai.
+
 ---
 
 ## Kiến trúc tổng quan

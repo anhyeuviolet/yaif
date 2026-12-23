@@ -21,8 +21,11 @@
       </div>
 
       <nav class="nav">
-        <button class="nav-item active" data-tab="search" title="Tìm kiếm">
-          <span class="nav-ico">⌕</span><span class="nav-label">Tìm kiếm</span>
+        <button class="nav-item active" data-tab="search" title="Tìm ảnh">
+          <span class="nav-ico">⌕</span><span class="nav-label">Tìm ảnh</span>
+        </button>
+        <button class="nav-item" data-tab="files" title="Tìm tệp">
+          <span class="nav-ico">☰</span><span class="nav-label">Tìm tệp</span>
         </button>
         <button class="nav-item" data-tab="library" title="Thư viện & Nguồn">
           <span class="nav-ico">▤</span><span class="nav-label">Thư viện & Nguồn</span>
@@ -245,7 +248,34 @@
               <button class="btn-ghost btn-sm" id="btn-insp-copy">📋 Copy đường dẫn</button>
               <button class="btn-ghost btn-sm" id="btn-insp-zoom">⤢ Phóng to</button>
             </div>
+            <div class="near insp-near" id="insp-near"></div>
           </aside>
+        </div>
+      </section>
+
+      <!-- TAB: FILES -->
+      <section class="tab-panel" id="tab-files">
+        <div class="f-wrap">
+          <div class="f-main">
+            <div class="f-top">
+              <input class="input" id="fq" placeholder="Gõ tên tệp hoặc thư mục, không cần dấu. Vd: phong khach *.dwg   ext:max;skp   size:>10mb   dm:thisweek" autocomplete="off" spellcheck="false" maxlength="400" />
+              <div class="f-err hidden" id="ferr"></div>
+              <div class="f-row" id="fchips"></div>
+              <div class="f-row hidden" id="fscope"></div>
+            </div>
+            <div class="f-head">
+              <button data-s="name" data-t="Tên">Tên</button>
+              <button data-s="path" data-t="Thư mục">Thư mục</button>
+              <button data-s="size" data-t="Kích thước" class="num">Kích thước</button>
+              <button data-s="mtime" data-t="Ngày sửa">Ngày sửa</button>
+            </div>
+            <div class="f-list" id="flist" tabindex="0"><div id="frows"></div></div>
+            <div class="f-status">
+              <span id="fcount"></span><span id="flive"></span>
+              <button class="btn-link small hidden" id="frescan" title="Đọc lại toàn bộ thư mục trong các nguồn">Quét lại</button>
+            </div>
+          </div>
+          <aside class="f-side" id="fside"></aside>
         </div>
       </section>
 
@@ -254,8 +284,8 @@
         <div class="page-wrap">
           <header class="page-header">
             <div>
-              <h1>Thư viện & Nguồn ảnh</h1>
-              <p>Thêm thư mục ảnh trên máy, ổ mạng NAS (SMB) hoặc thư mục OneDrive / Google Drive đang đồng bộ.</p>
+              <h1>Thư viện & Nguồn</h1>
+              <p>Thêm thư mục trên máy, ổ mạng NAS (SMB) hoặc thư mục OneDrive / Google Drive đang đồng bộ. Mỗi nguồn chọn dùng để tìm ảnh (AI), tìm tệp (theo tên), hoặc cả hai.</p>
             </div>
             <div class="header-actions">
               <button class="btn-primary" id="btn-start-index">▶ Cập nhật index</button>
@@ -265,7 +295,7 @@
 
           <div class="card">
             <div class="card-head">
-              <h3>1. Danh sách thư mục / nguồn ảnh</h3>
+              <h3>1. Danh sách thư mục / nguồn</h3>
               <div class="btn-row">
                 <button class="btn-accent btn-sm" id="btn-add-folder">➕ Thêm thư mục…</button>
                 <button class="btn-secondary btn-sm" id="btn-add-smb">🌐 Ổ mạng SMB…</button>
@@ -277,7 +307,7 @@
             </div>
 
             <ul class="root-list" id="root-list">
-              <li class="root-empty">Chưa có thư mục ảnh nào. Hãy bấm “➕ Thêm thư mục…” hoặc chọn nhanh gợi ý bên dưới.</li>
+              <li class="root-empty">Chưa có thư mục nào. Hãy bấm “➕ Thêm thư mục…” hoặc chọn nhanh gợi ý bên dưới.</li>
             </ul>
 
             <div class="quick-sources hidden" id="quick-sources">
@@ -843,5 +873,6 @@
   <div class="toast-stack" id="toast-stack"></div>
 
   <script src="/static/app.js"></script>
+  <script src="/static/files.js"></script>
 </body>
 </html>

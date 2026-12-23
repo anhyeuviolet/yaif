@@ -129,6 +129,8 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "index failed: $LASTEXITCODE" }
           & $w doctor check --index "$env:RUNNER_TEMP\idx"
           if ($LASTEXITCODE -ne 0) { throw "doctor check failed" }
+          & $w catalog --once --db "$env:RUNNER_TEMP\catalog\files.db" --root "$env:GITHUB_WORKSPACE\assets"
+          if ($LASTEXITCODE -ne 0) { throw "catalog failed: $LASTEXITCODE" }
           # Kế thừa bản portable cũ: config cũ + index -> sao chép sang thư mục mới
           $old = "$env:RUNNER_TEMP\oldportable"
           New-Item -ItemType Directory -Force $old | Out-Null

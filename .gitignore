@@ -36,3 +36,10 @@ image_finder_portable_cuda/
 
 # OAuth client dong goi (CI tao tu secrets)
 packaging/cloud_clients.json
+
+# Dich nguoc / phan tich nhi phan (chi de tham khao tren may)
+/RE/
+# Danh mục tệp khi chạy từ mã nguồn (chứa tên thư mục thật)
+/catalog/
+# Kế hoạch và ghi chú nội bộ, chỉ để trên máy
+/PLAN_V4.md

@@ -281,6 +281,8 @@ class SearchEngine:
         self.detector = None
         self._drive_state: Dict[str, Tuple[bool, float]] = {}
         self.cloud_links: Dict[str, Tuple[str, str]] = {}
+        # Hàm (path) -> True nếu chắc chắn tệp còn tồn tại (danh mục tệp đang theo dõi thư mục đó).
+        self.file_exists_hint: Optional[Callable[[str], bool]] = None
         self.load_indexes()
 
     def set_index_root(self, new_root: Path, device: Optional[str] = None) -> None:
@@ -298,6 +300,11 @@ class SearchEngine:
                 self.embedder = None
                 self.detector = None
                 self.load_indexes()
+
+    def file_exists(self, path: str) -> bool:
+        """Hỏi danh mục tệp trước (không tốn lượt đi về NAS); không chắc thì hỏi đĩa."""
+        hint = self.file_exists_hint
+        return bool(hint and hint(path)) or os.path.exists(long_path(path))
 
     def drive_online(self, drive: str) -> bool:
         """Ổ mạng mất kết nối làm os.path.exists treo vài giây/lần -> kiểm 1 lần / 30s.
@@ -691,7 +698,7 @@ class SearchEngine:
                 if not self.drive_online(drive):
                     offline.add(drive)
                     continue
-                if not cloud and not os.path.exists(long_path(path)):
+                if not cloud and not self.file_exists(path):
                     continue
                 name = rec.get("name") or (CloudURI.parse(path).name if cloud else Path(path).name)
                 folder = rec.get("folder") or (drive_label(drive) if cloud else str(Path(path).parent))
