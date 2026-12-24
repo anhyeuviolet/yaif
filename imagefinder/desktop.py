@@ -253,6 +253,70 @@ class DesktopController:
         from .server import _pick_folder_tk
         return _pick_folder_tk(title, initialdir)
 
+    def drag_files(self, paths: List[str]) -> bool:
+        """Bắt đầu kéo thả của Windows từ cửa sổ app. False: không phải cửa sổ gốc nên không kéo ra ngoài được.
+
+        Chỉ cho chép hoặc tạo lối tắt: kéo sang chỗ khác trên cùng ổ, Windows mặc định là DỜI tệp gốc."""
+        form = getattr(self.window, "native", None)
+        if form is None or os.name != "nt":
+            return False
+        import ctypes
+
+        from System import Action
+        from System.Collections.Specialized import StringCollection
+        from System.Windows.Forms import DataObject, DragAction, DragDropEffects, QueryContinueDragEventHandler
+
+        user32, kernel32 = ctypes.windll.user32, ctypes.windll.kernel32
+
+        def held(keys=((1, 1), (2, 2))) -> int:
+            """Các nút đang giữ, ghi theo kiểu cờ MK_* của Windows."""
+            return sum(flag for vk, flag in keys if user32.GetAsyncKeyState(vk) & 0x8000)
+
+        def go() -> None:
+            first, done, heard = [True], threading.Event(), [time.monotonic()]
+
+            def ask(_sender, e) -> None:
+                was_first, first[0], heard[0] = first[0], False, time.monotonic()
+                if e.EscapePressed:
+                    return
+                if held():
+                    e.Action = DragAction.Continue  # Windows có thể không thấy nút đang giữ và tưởng là đã thả
+                    return
+                # Nhả chuột trước khi kéo kịp bắt đầu thì bỏ, không thả tệp vào chỗ con trỏ tình cờ đang đứng.
+                e.Action = DragAction.Cancel if was_first else DragAction.Drop
+
+            def tick(thread_id: int) -> None:
+                # Cú nhấn chuột thuộc về tiến trình trình duyệt nhúng, nên vòng kéo của Windows có thể không nhận
+                # được chuyển động chuột và đứng chờ mãi: im quá lâu thì đánh thức nó. Windows lấy trạng thái nút
+                # từ chính tin này, nên phải ghi đúng nút và phím đang giữ; ghi 0 thì nơi nhận tưởng vừa buông
+                # chuột và con trỏ nháy liên tục giữa "thả được" và "không thả được".
+                while not done.wait(0.03):
+                    if time.monotonic() - heard[0] > 0.1:
+                        user32.PostThreadMessageW(thread_id, 0x0200, held(((1, 1), (2, 2), (16, 4), (17, 8))), 0)
+
+            watch = QueryContinueDragEventHandler(ask)
+            try:
+                if not held():
+                    return
+                names = StringCollection()
+                for p in paths:
+                    names.Add(p)
+                data = DataObject()
+                data.SetFileDropList(names)
+                form.QueryContinueDrag += watch
+                threading.Thread(target=tick, args=(kernel32.GetCurrentThreadId(),), daemon=True, name="drag-tick").start()
+                try:
+                    form.DoDragDrop(data, DragDropEffects.Copy | DragDropEffects.Link)
+                finally:
+                    done.set()
+                    form.QueryContinueDrag -= watch
+            except Exception as e:  # lỗi trong luồng giao diện sẽ làm sập cửa sổ
+                if self.app_state is not None:
+                    self.app_state.bus.log(f"Không kéo thả được: {e}")
+
+        form.BeginInvoke(Action(go))
+        return True
+
     def pick_file(self, title: str = "Chọn file") -> str:
         if self.window is not None:
             try:

@@ -14,10 +14,12 @@ import time
 from typing import Dict, List, Optional
 
 from ..cloud import is_cloud
+from ..fileops import is_odd
 from ..imaging import ALLOWED_EXTS, long_path
 from ..winutil import spawn, terminate_tree
 from . import catalog_db_path
 from .engine import CatalogIndex, crumbs
+from .exclude import Excluder
 from .filetypes import GROUPS, Classifier, fold, is_blocked_open
 from .scan import list_dir
 from .service import EXIT_BUSY, EXIT_CORRUPT
@@ -26,10 +28,12 @@ from .store import root_key
 RESTART_SECONDS = (2, 10, 30, 60)
 
 
-def top_roots(roots: List[str]) -> List[str]:
-    """Bỏ nguồn nằm trong nguồn khác để một tệp không hiện hai lần."""
+def top_roots(roots: List[str], ex: Optional[Excluder] = None) -> List[str]:
+    """Bỏ nguồn nằm trong nguồn khác để một tệp không hiện hai lần. Nguồn con nằm ở chỗ mà nguồn cha bỏ qua
+    thì giữ lại: người dùng đã thêm riêng nó."""
     keys = {root_key(r): r for r in roots}
-    return [r for k, r in keys.items() if not any(k != o and k.startswith(o + "\\") for o in keys)]
+    return [r for k, r in keys.items() if not any(
+        k != o and k.startswith(o + "\\") and not (ex and ex.covers(p, k[len(o) + 1:])) for o, p in keys.items())]
 
 
 def inside(path: str, roots: List[str]) -> bool:
@@ -55,8 +59,12 @@ class CatalogManager:
     # ------------------------------------------------------------ vòng đời
     def settings(self) -> dict:
         c = self.cfg
-        return {"roots": top_roots(c.catalog_roots), "groups": c.catalog_groups, "custom_exts": c.catalog_custom_exts,
+        return {"roots": self._tops(), "groups": c.catalog_groups, "custom_exts": c.catalog_custom_exts,
+                "excludes": c.catalog_excludes,
                 "workers": c.catalog_workers, "reconcile_hours": c.catalog_reconcile_hours}
+
+    def _tops(self) -> List[str]:
+        return top_roots(self.cfg.catalog_roots, Excluder(self.cfg.catalog_excludes))
 
     def start(self) -> None:
         with self._lock:
@@ -89,18 +97,15 @@ class CatalogManager:
             self._spawn(want)
 
     def _spawn(self, want: dict) -> None:
-        args: List[str] = []
-        for r in want["roots"]:
-            args += ["--root", r]
-        args += ["--groups", ",".join(want["groups"]), "--custom-exts", ",".join(want["custom_exts"]),
-                 "--workers", str(want["workers"]), "--reconcile-hours", str(want["reconcile_hours"])]
         try:
-            proc = spawn("catalog", args, stdin=True)
+            # Cấu hình đi qua stdin: danh sách bỏ qua có thể dài quá mức cho phép của dòng lệnh.
+            proc = spawn("catalog", ["--stdin-config"], stdin=True)
         except OSError as e:
             self.error = f"Không chạy được tiến trình danh mục: {e}"
             self.bus.log(f"⚠ {self.error}")
             return
         self._proc, self._sent = proc, want
+        self._send(want)
         threading.Thread(target=self._pump, args=(proc,), daemon=True, name="catalog-pump").start()
 
     def _send(self, cmd) -> None:
@@ -140,6 +145,10 @@ class CatalogManager:
 
     def rescan(self, root: str = "") -> None:
         self._send({"cmd": "rescan", **({"root": root} if root else {})})
+
+    def touched(self, paths: List[str]) -> None:
+        """App vừa tự đổi các đường dẫn này: đọc lại thư mục chứa chúng ngay, khỏi chờ hệ điều hành báo."""
+        self._send({"cmd": "touch", "paths": paths})
 
     def _pump(self, proc: subprocess.Popen) -> None:
         t0 = time.monotonic()
@@ -185,9 +194,9 @@ class CatalogManager:
         if ix:
             ix.close()
         db = catalog_db_path()
-        for suffix in ("", "-wal", "-shm"):
+        for f in (f"{db}", f"{db}-wal", f"{db}-shm", str(db.with_suffix(".snap"))):
             try:
-                os.remove(f"{db}{suffix}")
+                os.remove(f)
             except OSError:
                 pass
 
@@ -246,16 +255,16 @@ class CatalogManager:
             "groups": [{"id": g.id, "name": g.name, "on": g.id in on, "default": g.default, "exts": list(g.exts),
                         "count": counts.get(g.id, 0) if g.id in on else skipped.get(g.id) or counts.get(g.id, 0)} for g in GROUPS],
             "custom_exts": c.catalog_custom_exts, "roots": st.get("roots", []), "scan": st.get("scan"),
-            "root_count": len(top_roots(c.catalog_roots)),
+            "root_count": len(self._tops()), "excludes": c.catalog_excludes,
         }
 
-    def search(self, q: str, sort: str, desc: bool, limit: int, offset: int, scope: str) -> dict:
+    def search(self, q: str, sort: str, desc: bool, limit: int, offset: int, scope: str, mixed: bool = False) -> dict:
         ix = self.index()
         if ix is None or not self.cfg.catalog_enabled:
-            return {"items": [], "total": 0, "words": [], "folders": False}
-        r = ix.search(q, self.cfg.catalog_groups, self.cfg.catalog_custom_exts, sort, desc, limit, offset, scope)
+            return {"items": [], "total": 0, "folder_total": 0, "words": [], "folders": False}
+        r = ix.search(q, self.cfg.catalog_groups, self.cfg.catalog_custom_exts, sort, desc, limit, offset, scope, mixed)
         for i in r["items"]:
-            i["blocked"] = is_blocked_open(i["name"])
+            i["blocked"] = i["group"] != "folder" and is_blocked_open(i["name"])
         return r
 
     def siblings(self, path: str, folder: str, recursive: bool) -> Optional[dict]:
@@ -321,6 +330,18 @@ class CatalogManager:
         ix = self.index()
         return ix.count_since(root, marks, [e[1:] for e in sorted(ALLOWED_EXTS)]) if ix else 0
 
+    def op_refusal(self, paths: List[str]) -> str:
+        """Lý do không được đổi tên / xoá / chép các mục này từ app; rỗng nếu được."""
+        roots = {root_key(r) for r in self.cfg.all_roots}
+        for p in paths:
+            if is_cloud(p) or not os.path.isabs(p) or ":" in p[2:] or p.startswith(("\\\\?\\", "\\\\.\\")):
+                return "Đường dẫn không hợp lệ."
+            if root_key(p) in roots:
+                return "Đây là thư mục gốc của một nguồn. Hãy làm việc này trong Explorer."
+            if not inside(p, self.cfg.all_roots):
+                return "Tệp nằm ngoài các nguồn đã thêm."
+        return ""
+
     def open_refusal(self, path: str) -> str:
         """Lý do không được mở tệp này từ app; rỗng nếu được."""
         if not path or is_cloud(path):
@@ -329,6 +350,8 @@ class CatalogManager:
         name = re.split(r"[\\/]", p)[-1]
         if is_blocked_open(p) or ":" in name:
             return "Tệp chạy được hoặc lối tắt: chỉ mở thư mục, không mở thẳng từ app."
+        if is_odd(p):
+            return "Tên kết thúc bằng dấu chấm hoặc khoảng trắng nên Windows dễ mở nhầm tệp khác. Hãy đổi tên trước."
         if os.path.isdir(long_path(p)):
             return "Đây là thư mục. Hãy dùng “Mở thư mục”."
         # Ảnh có thể đến từ index cũ của nguồn đã gỡ, nên không đòi nằm trong nguồn.

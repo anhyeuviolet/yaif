@@ -7,7 +7,7 @@
 **Semantic, Object-Level & Multilingual Image Search — across Local Drives, SMB/NAS Shares, Synced Cloud Folders, Google Drive & OneDrive.**  
 *Unified Desktop App · 100% Standard Windows User-Mode (Zero-Admin) · Fast, Private & Crash-Safe.*
 
-[![Version](https://img.shields.io/badge/version-3.1.0-f59e0b?style=for-the-badge)](imagefinder/__init__.py)
+[![Version](https://img.shields.io/badge/version-4.0.0-f59e0b?style=for-the-badge)](imagefinder/__init__.py)
 [![Platform](https://img.shields.io/badge/Windows-10%20%2F%2011%20(User--mode)-0284c7?style=for-the-badge&logo=windows)](installer/ImageFinder.iss)
 [![Python](https://img.shields.io/badge/Python-3.11%2B-10b981?style=for-the-badge&logo=python&logoColor=white)](requirements.txt)
 [![AI](https://img.shields.io/badge/CLIP%20%C2%B7%20SigLIP%202%20%C2%B7%20YOLOv8%20%C2%B7%20FAISS-8b5cf6?style=for-the-badge)](imagefinder/models.py)
@@ -23,7 +23,7 @@
 
 > *"Stop memorizing file names — find that wooden armchair, pendant lamp, architectural facade, or tiny detail inside tens of thousands of images in milliseconds."*
 
-**Yet Another Image Finder (v3.1.0)** combines CLIP / SigLIP 2 + YOLO + FAISS semantic and object-level retrieval with a **single unified Desktop Studio App** (FastAPI + WebView2 / Edge App Mode + System Tray). It works out of the box under a standard non-admin Windows account, supports **600-class Open Images V7 object detection** (`yolov8s-oiv7.pt` by default for interior/exterior & 3D asset libraries), interactive query region cropping, persistent disk thumbnail caching, and verified 1-click GitHub Releases self-updates.
+**Yet Another Image Finder (v4.0.0)** combines CLIP / SigLIP 2 + YOLO + FAISS semantic and object-level retrieval with a **single unified Desktop Studio App** (FastAPI + WebView2 / Edge App Mode + System Tray). It works out of the box under a standard non-admin Windows account, supports **600-class Open Images V7 object detection** (`yolov8s-oiv7.pt` by default for interior/exterior & 3D asset libraries), interactive query region cropping, persistent disk thumbnail caching, and verified 1-click GitHub Releases self-updates.
 
 ---
 
@@ -76,10 +76,12 @@
 
 The **Tìm tệp** (Files) tab searches file and folder names across local drives and NAS shares as you type. Selecting an image in the image search also lists the other files in its folder: drawings, 3D models, quotes.
 
-- **Enabled by default:** PDF, Office, AutoCAD / Revit / Navisworks / IFC, 3D (3ds Max, SketchUp, Rhino, Blender, FBX, STEP, SolidWorks, Inventor...), images and graphics (PSD, AI, SVG, EXR...). Other types (CNC, archives, video...) are scanned only when you turn them on.
-- **Accent-insensitive, any word order.** Syntax: `"exact phrase"`, `*.dwg`, `a|b`, `!exclude`, `ext:max;skp`, `size:>10mb`, `dm:thisweek`, `path:client`, `folder:sofa`.
-- **Stays current:** uses Windows change notifications, and re-checks on start, on reconnect and every 6 hours. If the network drops, the last known list is kept.
-- **Light and private:** reads names, sizes and dates only, never file contents, and writes nothing to the share. The list lives in `<data dir>\catalog` on your PC and can be deleted at any time.
+- **Enabled by default:** PDF, Office, AutoCAD / Revit / Navisworks / IFC, 3D (3ds Max, SketchUp, Rhino, Blender, FBX, STEP, SolidWorks, Inventor...), images and graphics (PSD, AI, SVG, EXR...). Other types (CNC, archives, video, source code & text...) are scanned only when you turn them on.
+- **Accent-insensitive, any word order.** Syntax: `"exact phrase"`, `*.dwg`, `a|b`, `!exclude`, `ext:max;skp`, `size:>10mb`, `dm:thisweek`, `path:client`, `folder:sofa`, `file:sofa`. Folders whose name matches are listed together with files.
+- **Act on results:** drag files into Teams, email or Explorer (always a copy, the original stays), right-click menu, Ctrl / Shift multi-select, copy and cut files (Ctrl+C, Ctrl+X), rename (F2), delete to the Recycle Bin (Delete). Network drives have no Recycle Bin, so the app asks separately before deleting for good.
+- **Whole drives:** add `C:\` or `D:\` to search the entire PC, no admin rights needed. *Skipped folders* (editable) leave out `node_modules`, `.git`, `AppData\Local`... by default. A whole drive is used for file search only, not for the image index.
+- **Stays current:** uses Windows change notifications, and re-checks on start, on reconnect and every 6 hours. Local NTFS drives use the volume's change journal to re-read only what changed while the app was closed. If the network drops, the last known list is kept.
+- **Light and private:** reads names, sizes and dates only, never file contents, and writes nothing to the share on its own (only when you rename or delete a file yourself). The list lives in `<data dir>\catalog` on your PC and can be deleted at any time.
 - **Per source:** each source can be used for **images** (AI index), **files** (names), or both.
 
 ---

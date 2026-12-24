@@ -7,7 +7,7 @@
   const MAX_ROWS = 400000; // trình duyệt giới hạn chiều cao phần tử khoảng 33 triệu px
   const COLORS = {
     pdf: "#c0392b", office: "#1e8449", cad: "#b9770e", "3d": "#2471a3", image: "#7d3c98",
-    cnc: "#566573", archive: "#7e5109", media: "#117864", other: "#626567", folder: "#b7950b",
+    cnc: "#566573", code: "#2e4053", archive: "#7e5109", media: "#117864", other: "#626567", folder: "#b7950b",
   };
   const THUMB_EXTS = new Set(["jpg", "jpeg", "png", "webp", "bmp", "gif", "tif", "tiff"]);
   const FIRST_CHIPS = 5;
@@ -16,6 +16,8 @@
     cat: null, sort: "mtime", desc: true, scope: "", scopeName: "",
     total: 0, words: [], folders: false, pages: new Map(), gen: 0,
     sel: null, selIndex: -1, abort: null, shown: false,
+    picked: new Map(), anchor: -1, folderTotal: 0, trail: [],
+    mixed: localStorage.getItem("yaif.files.mixed") !== "0", // thư mục nằm chung kết quả với tệp
   };
 
   // ---------------- Tiện ích ----------------
@@ -57,21 +59,136 @@
   // ---------------- Hành động ----------------
   async function openFile(i) {
     if (!i) return;
-    if (i.group === "folder" || i.blocked) { await openFolder(i); return; }
+    if (i.group === "folder") {
+      try { toast((await post("/api/action/open-folder", { path: i.path, enter: true })).message); } catch (e) { toast(e.message, "err"); }
+      return;
+    }
+    if (i.blocked) { await openFolder(i); return; }
     try { toast((await post("/api/action/open-file", { path: i.path })).message); } catch (e) { toast(e.message, "err"); }
   }
   async function openFolder(i) {
     if (!i) return;
     try { toast((await post("/api/action/open-folder", { path: i.path })).message); } catch (e) { toast(e.message, "err"); }
   }
-  async function copyPath(i) {
-    try { await navigator.clipboard.writeText(i.path); toast("Đã chép đường dẫn."); } catch { toast("Không chép được.", "err"); }
+  async function copyPaths(items) {
+    const all = items.map((i) => i.path);
+    try { await navigator.clipboard.writeText(all.join("\r\n")); toast(all.length > 1 ? `Đã chép ${num(all.length)} đường dẫn.` : "Đã chép đường dẫn."); } catch { toast("Không chép được.", "err"); }
   }
+
+  /** Hộp hỏi nhỏ. input: chữ có sẵn trong ô nhập (null = chỉ hỏi có / không). Trả về null nếu bỏ qua. */
+  function ask({ title, text = "", input = null, ok = "Đồng ý", danger = false, stem = false }) {
+    return new Promise((done) => {
+      const m = document.createElement("div");
+      m.className = "modal-backdrop f-ask";
+      m.innerHTML = `<div class="modal" role="dialog"><div class="modal-head"><h3>${esc(title)}</h3></div><div class="modal-body">${text ? `<div class="f-ask-text">${esc(text)}</div>` : ""}${input === null ? "" : '<input class="input" spellcheck="false" maxlength="255" />'}</div>`
+        + `<div class="modal-foot"><button class="btn-secondary btn-sm" data-a="no">Bỏ qua</button><button class="${danger ? "btn-danger" : "btn-primary"} btn-sm" data-a="yes">${esc(ok)}</button></div></div>`;
+      document.body.appendChild(m);
+      const box = m.querySelector("input");
+      const end = (v) => { m.remove(); $("#flist").focus({ preventScroll: true }); done(v); };
+      if (box) {
+        box.value = input;
+        box.focus();
+        const dot = stem ? input.lastIndexOf(".") : -1;
+        box.setSelectionRange(0, dot > 0 ? dot : input.length);
+      } else m.querySelector('[data-a="no"]').focus(); // bấm Enter nhầm thì không xoá gì
+      m.addEventListener("click", (e) => { if (e.target === m || e.target.dataset.a === "no") end(null); else if (e.target.dataset.a === "yes") end(box ? box.value : true); });
+      m.addEventListener("keydown", (e) => {
+        e.stopPropagation();
+        if (e.key === "Escape") end(null);
+        else if (e.key === "Enter" && box && e.target === box) end(box.value);
+      });
+    });
+  }
+
+  const chosen = () => (st.picked.size ? [...st.picked.values()] : st.sel ? [st.sel] : []);
+  /** items được chốt ngay lúc bấm: bảng có thể tự làm mới trong lúc hộp hỏi đang mở. */
+  async function act(op, items = chosen()) {
+    const one = items[0];
+    if (!one) return;
+    const what = items.length > 1 ? `${num(items.length)} mục` : `“${one.name}”`;
+    const body = { op, paths: items.map((i) => i.path) };
+    if (op === "rename") {
+      if (items.length > 1) { toast("Mỗi lần chỉ đổi tên được một mục.", "err"); return; }
+      const name = await ask({ title: "Đổi tên", input: one.name, ok: "Đổi tên", stem: one.group !== "folder" });
+      if (name === null || name.trim() === one.name) return;
+      body.name = name;
+      const ext = (n) => { const k = n.lastIndexOf("."); return k > 0 ? n.slice(k).toLowerCase() : ""; };
+      if (one.group !== "folder" && ext(name.trim()) !== ext(one.name)
+        && !(await ask({ title: "Đổi cả đuôi tệp?", text: `Đuôi đổi từ “${ext(one.name) || "không có"}” thành “${ext(name.trim()) || "không có"}”. Tệp có thể không mở được bằng phần mềm cũ.`, ok: "Vẫn đổi" }))) return;
+    } else if (op === "delete") {
+      let gone;
+      try { gone = (await post("/api/action/files", { op: "delete_check", paths: body.paths })).permanent; } catch (e) { toast(e.message, "err"); return; }
+      const list = (a) => a.slice(0, 6).map((i) => `• ${i.name}${i.group === "folder" ? " (thư mục và mọi thứ bên trong)" : ""}`).join("\n") + (a.length > 6 ? `\n… và ${num(a.length - 6)} mục nữa` : "");
+      const lost = new Set(gone);
+      const net = items.filter((i) => lost.has(i.path));
+      const bin = items.filter((i) => !lost.has(i.path));
+      const text = [net.length && `XOÁ HẲN, không lấy lại được (ổ mạng hoặc ổ rời không có Thùng rác):\n${list(net)}`, bin.length && `Chuyển vào Thùng rác:\n${list(bin)}`].filter(Boolean).join("\n\n");
+      if (!(await ask({ title: net.length ? `Xoá hẳn ${num(net.length)} mục?` : `Chuyển ${items.length > 1 ? what : "mục này"} vào Thùng rác?`, text, ok: net.length ? "Xoá hẳn" : "Xoá", danger: true }))) return;
+      body.permanent = net.map((i) => i.path);
+    }
+    try {
+      const r = await post("/api/action/files", body);
+      toast(r.message);
+      if (op === "rename" || op === "delete") {
+        if (st.sel && items.some((i) => i.path === st.sel.path)) { st.sel = null; st.selIndex = -1; }
+        st.picked.clear();
+        draw();
+        renderStatus();
+        renderSide();
+        setTimeout(() => { if (st.shown) renderSide(); else if (imageHit) window.YAIF.files.nearImage(imageHit); }, 1500); // khi danh mục đã cập nhật
+      }
+    } catch (e) { toast(e.message, "err"); }
+  }
+
+  async function skipFolder(path) {
+    if (!(await ask({ title: "Bỏ qua thư mục này?", text: `${path}\nTên tệp bên trong sẽ không còn hiện khi tìm. Tệp trên đĩa giữ nguyên. Sửa lại ở “Thư viện & Nguồn”.`, ok: "Bỏ qua thư mục" }))) return;
+    try { applyCatalog(await post("/api/files/excludes", { add: [path] })); toast("Đã thêm vào danh sách bỏ qua."); } catch (e) { toast(e.message, "err"); }
+  }
+
+  let menu = null;
+  function closeMenu() { if (menu) { menu.remove(); menu = null; } }
+  function openMenu(x, y, items) {
+    closeMenu();
+    const one = items.length === 1 ? items[0] : null;
+    const rows = [
+      one && (one.group === "folder" || !one.blocked) && ["Mở", "Enter", () => openFile(one)],
+      one && one.group !== "folder" && !one.blocked && ["Mở bằng…", "", () => act("open_with", items)],
+      one && ["Mở thư mục chứa nó", "", () => openFolder(one)],
+      one && one.group === "folder" && ["Tìm trong thư mục này", "", () => setScope(one.path)],
+      null,
+      ["Chép", "Ctrl+C", () => act("copy", items)],
+      ["Cắt", "Ctrl+X", () => act("cut", items)],
+      ["Chép đường dẫn", "", () => copyPaths(items)],
+      null,
+      one && ["Đổi tên", "F2", () => act("rename", items)],
+      ["Xoá", "Delete", () => act("delete", items)],
+      one && one.group === "folder" && ["Bỏ qua thư mục này khi quét", "", () => skipFolder(one.path)],
+      one && null,
+      one && ["Thuộc tính", "", () => act("properties", items)],
+    ].filter((r) => r !== false && r !== undefined);
+    menu = document.createElement("div");
+    menu.className = "f-menu";
+    rows.forEach((r) => {
+      const el = document.createElement(r ? "button" : "hr");
+      if (r) {
+        el.innerHTML = `<span>${esc(r[0])}</span><kbd>${esc(r[1])}</kbd>`;
+        el.addEventListener("click", () => { closeMenu(); r[2](); });
+      }
+      menu.appendChild(el);
+    });
+    document.body.appendChild(menu);
+    const b = menu.getBoundingClientRect();
+    menu.style.left = `${Math.max(4, Math.min(x, innerWidth - b.width - 4))}px`;
+    menu.style.top = `${Math.max(4, Math.min(y, innerHeight - b.height - 4))}px`;
+  }
+  document.addEventListener("mousedown", (e) => { if (menu && !menu.contains(e.target)) closeMenu(); }, true);
+  window.addEventListener("blur", closeMenu);
+  window.addEventListener("resize", closeMenu);
 
   // ---------------- Tìm ----------------
   let stale = false; // câu tìm đã đổi mà kết quả chưa về: bảng đang hiện là của câu trước
   async function fetchPage(p, gen, signal, fresh) {
-    const u = new URLSearchParams({ q: $("#fq").value, sort: st.sort, desc: st.desc, limit: PAGE, offset: p * PAGE, scope: st.scope });
+    const u = new URLSearchParams({ q: $("#fq").value, sort: st.sort, desc: st.desc, limit: PAGE, offset: p * PAGE, scope: st.scope, mixed: st.mixed });
     const r = await api(`/api/files/search?${u}`, { signal });
     if (gen !== st.gen) return null;
     if (fresh) st.pages = new Map();
@@ -87,8 +204,9 @@
     st.abort = new AbortController();
     const list = $("#flist");
     const first = keep ? Math.floor(list.scrollTop / ROW / PAGE) : 0;
-    stale = true;
-    if (!keep) { st.selIndex = -1; clearTimeout(typing); typing = null; }
+    // Danh mục vừa đổi thì bảng cũ vẫn đúng là của câu này: cứ cho bấm. Câu mới thì phải chờ kết quả.
+    if (!keep) stale = true;
+    if (!keep) { st.selIndex = -1; clearTimeout(typing); typing = null; st.picked.clear(); st.anchor = -1; }
     try {
       const r = await fetchPage(first, gen, st.abort.signal, true);
       if (!r) return;
@@ -96,6 +214,8 @@
       st.total = r.total;
       st.words = r.words || [];
       st.folders = r.folders;
+      st.folderTotal = r.folder_total || 0;
+      st.anchor = -1; // thứ tự dòng có thể đã khác
       $("#ferr").classList.add("hidden");
       $("#frows").style.height = `${Math.min(st.total, MAX_ROWS) * ROW}px`;
       if (!keep) list.scrollTop = 0;
@@ -119,6 +239,7 @@
     const list = $("#flist");
     const n = Math.min(st.total, MAX_ROWS);
     if (!n) {
+      drawn = "";
       $("#frows").innerHTML = emptyHtml();
       return;
     }
@@ -131,12 +252,14 @@
       const f = items[i % PAGE];
       if (!f) continue;
       const where = [base(f.root), f.rel].filter(Boolean).join("\\").split("\\").join(" › ");
-      h += `<div class="f-item${st.sel && f.path === st.sel.path ? " sel" : ""}" data-i="${i}" style="top:${i * ROW}px" title="${esc(f.path)}">`
+      h += `<div draggable="true" class="f-item${st.sel && f.path === st.sel.path ? " sel" : ""}${st.picked.has(f.path) ? " pick" : ""}" data-i="${i}" style="top:${i * ROW}px" title="${esc(f.path)}">`
         + `<div>${tag(f)}${hi(f.name)}</div><div class="p">${hi(where)}</div>`
         + `<div class="s">${f.group === "folder" ? "" : size(f.size)}</div><div class="d">${date(f.mtime)}</div></div>`;
     }
-    $("#frows").innerHTML = h;
+    if (h !== drawn || !$("#frows").firstChild) $("#frows").innerHTML = drawn = h; // không đổi thì để yên, kẻo mất cú bấm hay cú kéo đang dở
+    document.querySelector(".f-head").style.paddingRight = `${16 + list.offsetWidth - list.clientWidth}px`; // chừa đúng bằng thanh cuộn
   }
+  let drawn = "";
 
   const waiting = new Set();
   async function need(p) {
@@ -161,18 +284,37 @@
     return (st.pages.get(p) || [])[i % PAGE] || null;
   }
 
-  async function choose(i) {
-    if (stale) return;
+  const MAX_PICK = 2000;
+  /** how: "" chọn một; "add" thêm / bớt (Ctrl); "range" chọn cả đoạn (Shift). */
+  async function choose(i, how = "") {
+    if (stale) return false;
     const gen = st.gen;
     const f = await itemAt(i);
-    if (!f || gen !== st.gen) return;
+    if (!f || gen !== st.gen) return false;
+    if (how === "range") {
+      const from = st.anchor >= 0 ? st.anchor : st.selIndex >= 0 ? st.selIndex : i;
+      const [a, z] = from < i ? [from, i] : [i, from];
+      if (z - a >= MAX_PICK) { toast(`Chỉ chọn được tối đa ${num(MAX_PICK)} mục.`, "err"); return false; }
+      const got = [];
+      for (let k = a; k <= z; k++) { const x = await itemAt(k); if (x) got.push(x); }
+      if (gen !== st.gen) return false;
+      st.picked = new Map(got.map((x) => [x.path, x]));
+      st.anchor = from;
+    } else if (how === "add") {
+      if (!st.picked.size && st.sel) st.picked.set(st.sel.path, st.sel);
+      if (st.picked.has(f.path)) st.picked.delete(f.path); else if (st.picked.size < MAX_PICK) st.picked.set(f.path, f);
+      st.anchor = i;
+    } else { st.picked.clear(); st.anchor = i; }
     st.selIndex = i;
-    st.sel = f;
+    // Ctrl + bấm để bỏ: mục vừa bỏ không được còn là mục đang chọn.
+    st.sel = how === "add" && !st.picked.has(f.path) ? [...st.picked.values()].pop() || null : f;
     const l = $("#flist");
     if (i * ROW < l.scrollTop) l.scrollTop = i * ROW;
     if ((i + 1) * ROW > l.scrollTop + l.clientHeight) l.scrollTop = (i + 1) * ROW - l.clientHeight;
     draw();
+    renderStatus();
     renderSide();
+    return true;
   }
 
   // ---------------- Hàng loại tệp, phạm vi, trạng thái ----------------
@@ -180,7 +322,7 @@
   function renderChips() {
     const c = st.cat;
     if (!c) return;
-    const key = JSON.stringify([c.groups.map((g) => [g.id, g.on, g.count]), c.custom_exts, st.scope, st.sort, st.desc]);
+    const key = JSON.stringify([c.groups.map((g) => [g.id, g.on, g.count]), c.custom_exts, st.scope, st.trail.length, st.sort, st.desc, st.mixed]);
     if (key === chipKey || document.querySelector(".f-ext")) return;
     chipKey = key;
     const chip = (g) => {
@@ -188,13 +330,13 @@
       const tip = `${g.on ? "Đang tìm" : "Bấm để tìm thêm"}: ${g.exts.length ? g.exts.map((e) => `.${e}`).join(" ") : "mọi đuôi chưa thuộc nhóm nào"}`;
       return `<button class="f-chip ${g.on ? "on" : "off"}" data-g="${esc(g.id)}" title="${esc(tip)}">${g.on ? "" : "+ "}${esc(g.name)}${n}</button>`;
     };
-    $("#fchips").innerHTML = c.groups.slice(0, FIRST_CHIPS).map(chip).join("") + '<span class="f-sep"></span>'
+    $("#fchips").innerHTML = `<button class="f-chip ${st.mixed ? "on" : "off"}" data-act="mixed" title="Hiện cả thư mục có tên khớp">${st.mixed ? "" : "+ "}Thư mục</button>` + c.groups.slice(0, FIRST_CHIPS).map(chip).join("") + '<span class="f-sep"></span>'
       + c.groups.slice(FIRST_CHIPS).map(chip).join("")
       + c.custom_exts.map((e) => `<button class="f-chip on" data-x="${esc(e)}" title="Bấm để bỏ đuôi này">.${esc(e)} ✕</button>`).join("")
       + '<button class="f-chip off" data-act="ext" title="Thêm một đuôi tệp riêng">+ Đuôi khác…</button>';
     $("#fscope").classList.toggle("hidden", !st.scope);
     $("#fscope").innerHTML = st.scope
-      ? `<span class="muted small">Chỉ trong:</span><button class="f-chip on" data-act="unscope" title="${esc(st.scope)}">${esc(st.scopeName)} ✕</button>` : "";
+      ? `${st.trail.length ? '<button class="btn-secondary btn-xs" data-act="back">← Quay lại</button>' : ""}<span class="muted small">Đang xem trong thư mục</span><button class="f-chip on" data-act="unscope" title="${esc(st.scope)}\nBấm để tìm lại ở mọi nguồn">📁 ${esc(st.scopeName)} ✕</button>` : "";
     document.querySelectorAll(".f-head button").forEach((b) => {
       const on = b.dataset.s === st.sort;
       b.classList.toggle("act", on);
@@ -204,6 +346,7 @@
 
   function liveText(c) {
     const roots = c.roots || [];
+    const slow = roots.some((r) => r.state === "polling");
     if (!c.enabled) return ["off", "Tìm tệp đang tắt"];
     if (c.error) return ["bad", c.error];
     if (c.scan) return ["busy", `Đang quét ${base(c.scan.root)}: ${num(c.scan.files)} tệp, ${num(c.scan.dirs)} thư mục`];
@@ -211,82 +354,96 @@
     if (off.length) return ["bad", `Mất kết nối ${off.map((r) => base(r.path)).join(", ")}, đang dùng danh sách cũ`];
     if (roots.some((r) => r.state === "scanning")) return ["busy", "Đang quét…"];
     if (!roots.length) return [c.root_count ? "busy" : "off", c.root_count ? "Đang khởi động…" : ""];
-    if (roots.every((r) => r.state === "watching")) return ["ok", "Đang theo dõi thay đổi"];
+    if (!slow) return ["ok", "Đang theo dõi thay đổi"];
     return ["ok", "Có nguồn không theo dõi được, tự quét lại mỗi 6 giờ"];
   }
 
   function renderStatus() {
     const c = st.cat;
     if (!c) return;
-    $("#fcount").textContent = `${num(st.total)} ${st.folders ? "thư mục" : "tệp"}`;
+    const nf = st.total - st.folderTotal;
+    $("#fcount").textContent = (st.folders ? `${num(st.total)} thư mục` : `${num(nf)} tệp${st.folderTotal ? `, ${num(st.folderTotal)} thư mục` : ""}`)
+      + (st.picked.size > 1 ? ` · đang chọn ${num(st.picked.size)}` : "");
     const [k, text] = liveText(c);
     $("#flive").innerHTML = text ? `<span class="fdot ${k}"></span>${esc(text)}` : "";
     $("#frescan").classList.toggle("hidden", !(c.enabled && c.running && !c.scan));
   }
 
   // ---------------- Khối "Cùng thư mục" ----------------
-  /** Vẽ vào ``box`` các tệp quanh ``item``. ctx.pick(i): khi bấm một tệp. */
-  function near(box, item, ctx) {
+  /** Vẽ vào ``box`` các tệp cùng thư mục với ``item``. ctx.pick(i): khi bấm một tệp.
+   *  Muốn xem thư mục cha hay cả danh sách thì mở ở bảng chính, không đổ thêm vào cột hẹp này. */
+  async function near(box, item, ctx) {
     const token = (box._token = (box._token || 0) + 1);
     const home = item.group === "folder" ? item.path : item.folder;
-    async function load(folder, recursive) {
-      let d;
-      try {
-        const u = new URLSearchParams({ path: item.path, folder, recursive });
-        d = await api(`/api/files/siblings?${u}`);
-      } catch (e) {
-        if (box._token === token) box.innerHTML = `<div class="muted small">${esc(e.message)}</div>`;
-        return;
-      }
-      if (box._token !== token) return;
-      const cr = d.crumbs;
-      const indexed = d.source === "catalog"; // "live": nguồn chưa có trong danh mục, server đọc thẳng một thư mục
-      const up = indexed && cr.length > 1 ? cr[cr.length - 2] : null;
-      // Đường dẫn đầy đủ của tệp vẫn hiện khi đang xem thư mục cha; phần đang xem được tô đậm.
-      const full = box._full && box._full.length > cr.length ? box._full : (box._full = cr);
-      let h = `<div class="crumbs">${full.map((c, i) => `<button class="${i === cr.length - 1 ? "cur" : ""}" data-lv="${i}" title="${esc(c.path)}">${esc(c.name)}</button>`).join("›")}</div>`
-        + `<div class="near-head"><b>${recursive ? `Trong ${esc(cr[cr.length - 1].name)}` : "Cùng thư mục"}</b> <span class="muted small">(${num(d.count)} tệp)</span> ${indexed ? '<button class="btn-link" data-act="in">Tìm trong đây</button>' : ""}</div>`;
-      const rows = [];
-      for (const g of d.groups) {
-        h += `<div class="sib-h">${esc(g.name)} · ${num(g.count)}</div>`;
-        for (const i of g.items.slice(0, 6)) {
-          rows.push(i);
-          h += `<div class="sib" data-k="${rows.length - 1}" title="${esc(i.path)}">${tag(i)}<span class="sib-n">${esc(i.name)}</span>`
-            + `<button data-act="open" title="${i.blocked ? "Mở thư mục chứa tệp" : "Mở tệp"}">${i.blocked ? "📂" : "Mở"}</button></div>`;
-        }
-        if (g.count > 6) h += indexed ? `<button class="btn-link small" data-act="in">và ${num(g.count - 6)} tệp nữa</button>` : `<div class="muted small">và ${num(g.count - 6)} tệp nữa</div>`;
-      }
-      if (!d.count) h += '<div class="muted small">Không có tệp nào khác thuộc các loại đang bật.</div>';
-      if (up) h += '<button class="btn-secondary btn-sm near-up" data-act="up"></button>';
-      box.innerHTML = h;
-      if (up) {
-        const btn = box.querySelector(".near-up");
-        btn.textContent = `Xem cả ${up.name}`;
-        api(`/api/files/siblings?${new URLSearchParams({ path: item.path, folder: up.path, recursive: true })}`)
-          .then((x) => { if (box._token === token && btn.isConnected) btn.textContent = `Xem cả ${up.name} (${num(x.count)} tệp)`; }).catch(() => {});
-      }
-      box.onclick = (e) => {
-        const act = e.target.dataset.act;
-        const row = e.target.closest("[data-k]");
-        if (act === "in") setScope(d.folder);
-        else if (act === "up") load(up.path, true);
-        else if (act === "open") openFile(rows[row.dataset.k]);
-        else if (e.target.dataset.lv) { const c = full[e.target.dataset.lv]; load(c.path, c.path !== full[full.length - 1].path); }
-        else if (row) ctx.pick(rows[row.dataset.k], row);
-      };
-      box.ondblclick = (e) => { const row = e.target.closest("[data-k]"); if (row && !e.target.dataset.act) openFile(rows[row.dataset.k]); };
+    let d;
+    try {
+      d = await api(`/api/files/siblings?${new URLSearchParams({ path: item.path, folder: home, recursive: false })}`);
+    } catch (e) {
+      if (box._token === token) box.innerHTML = `<div class="muted small">${esc(e.message)}</div>`;
+      return;
     }
-    box._full = null;
-    load(home, false);
+    if (box._token !== token) return;
+    const cr = d.crumbs;
+    const indexed = d.source === "catalog"; // "live": nguồn chưa có trong danh mục, server đọc thẳng một thư mục
+    const here = indexed ? cr[cr.length - 1] : null; // thư mục cha thì bấm trên dòng đường dẫn
+    let h = `<div class="crumbs">${cr.map((c, i) => `<button class="${i === cr.length - 1 ? "cur" : ""}" data-lv="${i}" ${indexed ? "" : "disabled"} title="Xem danh sách trong thư mục ${esc(c.name)}">${esc(c.name)}</button>`).join("›")}</div>`
+      + `<div class="near-head"><b>${item.group === "folder" ? "Trong thư mục này" : "Cùng thư mục"}</b> <span class="muted small">(${num(d.count)} tệp${item.group === "folder" ? "" : " khác"})</span></div>`;
+    const rows = [];
+    for (const g of d.groups) {
+      h += `<div class="sib-h">${esc(g.name)} · ${num(g.count)}</div>`;
+      for (const i of g.items.slice(0, 6)) {
+        rows.push(i);
+        h += `<div class="sib" draggable="true" data-k="${rows.length - 1}" title="${esc(i.path)}">${tag(i)}<span class="sib-n">${esc(i.name)}</span>`
+          + `<button data-act="open" title="${i.blocked ? "Mở thư mục chứa tệp" : "Mở tệp"}">${i.blocked ? "📂" : "Mở"}</button></div>`;
+      }
+      if (g.count > 6) h += `<div class="muted small">và ${num(g.count - 6)} tệp nữa</div>`;
+    }
+    if (!d.count) h += '<div class="muted small">Không có tệp nào khác thuộc các loại đang bật.</div>';
+    if (here) {
+      h += `<button class="near-list" title="Mở danh sách ở bảng chính: ${esc(here.path)}"><span class="nl-do">Xem danh sách trong thư mục</span>`
+        + `<span class="nl-dir"><span class="nl-ico" aria-hidden="true">📁</span><b>${esc(here.name)}</b><span class="nl-n"></span></span></button>`;
+    }
+    box.innerHTML = h;
+    if (here) {
+      api(`/api/files/search?${new URLSearchParams({ q: "", scope: here.path, limit: 1 })}`)
+        .then((x) => { if (box._token === token) box.querySelector(".nl-n").textContent = `${num(x.total)} tệp`; }).catch(() => {});
+    }
+    const rowOf = (e) => { const r = e.target.closest("[data-k]"); return r && rows[r.dataset.k]; };
+    box.onclick = (e) => {
+      const t = e.target;
+      const f = rowOf(e);
+      if (t.closest(".near-list")) setScope(here.path);
+      else if (t.dataset.lv && indexed) setScope(cr[t.dataset.lv].path);
+      else if (t.dataset.act === "open") openFile(f);
+      else if (f) ctx.pick(f, t.closest("[data-k]"));
+    };
+    box.ondblclick = (e) => { if (rowOf(e) && !e.target.dataset.act) openFile(rowOf(e)); };
+    box.oncontextmenu = (e) => { if (rowOf(e)) { e.preventDefault(); openMenu(e.clientX, e.clientY, [rowOf(e)]); } };
+    box.ondragstart = (e) => { if (rowOf(e)) dragOut(e, [rowOf(e)]); };
   }
 
+  /** Mở danh sách của một thư mục ở bảng chính; nhớ chỗ đang đứng để quay lại. */
   function setScope(folder) {
+    if (!st.shown || st.scope !== folder || $("#fq").value) st.trail.push(st.shown ? { q: $("#fq").value, scope: st.scope, name: st.scopeName } : { tab: true });
     st.scope = folder;
     st.scopeName = base(folder);
-    switchTab("files");
     $("#fq").value = "";
+    if (st.shown) { renderChips(); run(); } else { st.stale = false; st.gen++; switchTab("files"); renderChips(); run(); }
+  }
+  function goBack() {
+    const t = st.trail.pop();
+    if (!t) return;
+    st.scope = t.scope || "";
+    st.scopeName = t.name || "";
+    $("#fq").value = t.q || "";
     renderChips();
-    run();
+    if (t.tab) { st.stale = true; switchTab("search"); } else run();
+  }
+
+  /** Kéo tệp ra Explorer, email... Trình duyệt không tự làm được với đường dẫn thật nên nhờ cửa sổ app. */
+  function dragOut(e, items) {
+    e.preventDefault();
+    post("/api/action/files", { op: "drag", paths: items.map((i) => i.path) }).catch((x) => toast(x.message, "err"));
   }
 
   function renderSide() {
@@ -303,15 +460,15 @@
     const canOpen = f.group !== "folder" && !f.blocked;
     s.innerHTML = `<div class="f-side-top"><span class="muted small">Chi tiết</span><button class="btn-ghost btn-xs" data-do="close">✕</button></div>${pic}
       <div class="insp-name">${esc(f.name)}</div>
-      ${f.group === "folder" ? "" : `<div class="muted small">${size(f.size)} · ${date(f.mtime)}</div>`}
+      <div class="muted small">${f.group === "folder" ? "" : `${size(f.size)} · `}${date(f.mtime)}</div>
       ${f.blocked ? '<div class="muted small">Tệp chạy được hoặc lối tắt: chỉ mở thư mục.</div>' : ""}
-      <div class="btn-row">${canOpen ? '<button class="btn-primary btn-sm" data-do="open">Mở tệp</button>' : ""}
-      <button class="btn-secondary btn-sm" data-do="folder">Mở thư mục</button><button class="btn-ghost btn-sm" data-do="copy">Chép đường dẫn</button></div>
+      <div class="btn-row">${canOpen ? '<button class="btn-primary btn-sm" data-do="open">Mở tệp</button>' : f.group === "folder" ? '<button class="btn-primary btn-sm" data-do="open">Mở</button>' : ""}
+      <button class="btn-secondary btn-sm" data-do="folder">Mở thư mục</button><button class="btn-secondary btn-sm" data-do="menu" title="Chép, cắt, đổi tên, xoá… (hoặc bấm chuột phải vào tệp)">Thao tác khác ▾</button></div>
       <div class="near"></div>`;
     const img = s.querySelector(".f-thumb img");
     if (img) img.onerror = () => { img.parentElement.style.background = color(f.group); img.replaceWith(`.${f.ext}`); };
     near(s.querySelector(".near"), f, {
-      pick: (i) => { st.sel = i; st.selIndex = -1; draw(); renderSide(); },
+      pick: (i) => { st.sel = i; st.selIndex = -1; st.picked.clear(); draw(); renderSide(); renderStatus(); },
     });
   }
 
@@ -323,6 +480,7 @@
     renderChips();
     renderStatus();
     renderRootStatus();
+    renderExcludes();
     if (st.shown && !st.total && (!before || before.enabled !== c.enabled || before.root_count !== c.root_count || !!before.scan !== !!c.scan)) draw();
   }
 
@@ -331,16 +489,49 @@
     const norm = (p) => String(p).replace(/\//g, "\\").replace(/\\+$/, "").toLowerCase();
     document.querySelectorAll("[data-root-status]").forEach((el) => {
       const k = norm(el.dataset.rootStatus);
-      const r = ((st.cat && st.cat.roots) || []).find((x) => k === norm(x.path) || k.startsWith(`${norm(x.path)}\\`));
+      const r = ((st.cat && st.cat.roots) || []).filter((x) => k === norm(x.path) || k.startsWith(`${norm(x.path)}\\`))
+        .sort((a, b) => b.path.length - a.path.length)[0]; // nguồn sát nhất
       const names = { scanning: "đang quét", watching: "đang theo dõi", polling: "tự quét lại mỗi 6 giờ", offline: "mất kết nối", starting: "đang khởi động" };
       el.textContent = !r ? "" : norm(r.path) === k ? `${num(r.files)} tệp · ${names[r.state] || r.state}` : `nằm trong ${base(r.path)}`;
     });
   }
 
+  // ---------------- Thư mục bỏ qua ----------------
+  const box = $("#ex-rules");
+  let exKey = null;
+  function renderExcludes() {
+    const rules = (st.cat && st.cat.excludes) || [];
+    const key = rules.join("\n");
+    if (key === exKey) return;
+    if (exKey === null || box.value === exKey) box.value = key; // đang sửa dở thì không đè lên
+    exKey = key;
+    exDirty();
+  }
+  function exDirty() { $("#btn-ex-save").disabled = box.value.trim() === (exKey || "").trim(); }
+  async function saveExcludes(body, msg) {
+    try {
+      const c = await post("/api/files/excludes", body);
+      exKey = null;
+      applyCatalog(c);
+      toast(msg);
+    } catch (e) { toast(e.message, "err"); }
+  }
+  box.addEventListener("input", exDirty);
+  $("#btn-ex-save").addEventListener("click", () => saveExcludes({ rules: box.value.split("\n") }, "Đã lưu. Danh sách tệp đang được cập nhật."));
+  $("#btn-ex-default").addEventListener("click", () => saveExcludes({ rules: null }, "Đã dùng lại danh sách mặc định."));
   let changedTimer = null;
+  let cost = 0;
+  let again = false;
   function catalogChanged() {
+    again = true;
     if (changedTimer) return;
-    changedTimer = setTimeout(() => { changedTimer = null; if (st.shown) run(true); else st.stale = true; }, 400);
+    // Theo dõi cả ổ đĩa thì tin đến liên tục: kho càng lớn (tìm càng lâu) càng làm mới thưa hơn.
+    changedTimer = setTimeout(async () => {
+      again = false;
+      if (st.shown) { const t = performance.now(); await run(true); cost = performance.now() - t; } else st.stale = true;
+      changedTimer = null;
+      if (again) catalogChanged(); // có tin mới trong lúc đang nạp
+    }, Math.max(400, Math.min(4000, cost * 8)));
   }
 
   document.addEventListener("yaif:tab", (e) => {
@@ -359,15 +550,39 @@
     if (act === "library") switchTab("library");
     else if (act === "enable") post("/api/files/enable", { enabled: true }).then((c) => { applyCatalog(c); run(); }).catch((x) => toast(x.message, "err"));
     const r = e.target.closest("[data-i]");
-    if (r) choose(Number(r.dataset.i));
+    if (r) choose(Number(r.dataset.i), e.shiftKey ? "range" : e.ctrlKey ? "add" : "");
   });
-  $("#frows").addEventListener("dblclick", (e) => { if (e.target.closest("[data-i]")) openFile(st.sel); });
+  $("#frows").addEventListener("contextmenu", async (e) => {
+    const r = e.target.closest("[data-i]");
+    if (!r) return;
+    e.preventDefault();
+    const f = rowItem(r);
+    if (!f || stale) return;
+    // Menu chỉ được nói về đúng dòng vừa bấm, hoặc về nhóm đang chọn có chứa dòng đó.
+    if (st.picked.has(f.path)) openMenu(e.clientX, e.clientY, [...st.picked.values()]);
+    else if (await choose(Number(r.dataset.i)) && st.sel && st.sel.path === f.path) openMenu(e.clientX, e.clientY, [f]);
+  });
+  $("#frows").addEventListener("dragstart", (e) => {
+    const r = e.target.closest && e.target.closest("[data-i]");
+    const f = r && !stale && rowItem(r);
+    if (f) dragOut(e, st.picked.has(f.path) ? [...st.picked.values()] : [f]); else e.preventDefault();
+  });
+  /** Mục của dòng đang hiện trên bảng; null nếu bảng đã được vẽ lại bằng dữ liệu khác. */
+  function rowItem(r) {
+    const f = (st.pages.get(Math.floor(r.dataset.i / PAGE)) || [])[r.dataset.i % PAGE];
+    return f && f.path === r.title ? f : null;
+  }
+  $("#frows").addEventListener("dblclick", (e) => {
+    const r = e.target.closest("[data-i]");
+    const f = r && !stale && !e.ctrlKey && !e.shiftKey && rowItem(r);
+    if (f) openFile(f);
+  });
   $("#fside").addEventListener("click", (e) => {
     const a = e.target.dataset.do;
     if (a === "open") openFile(st.sel);
     else if (a === "folder") openFolder(st.sel);
-    else if (a === "copy") copyPath(st.sel);
-    else if (a === "close") { st.sel = null; st.selIndex = -1; draw(); renderSide(); }
+    else if (a === "menu") { const b = e.target.getBoundingClientRect(); openMenu(b.left, b.bottom + 4, [st.sel]); }
+    else if (a === "close") { st.sel = null; st.selIndex = -1; st.picked.clear(); draw(); renderSide(); renderStatus(); }
   });
   $("#frescan").addEventListener("click", () => post("/api/files/rescan").then(() => toast("Đang quét lại.")).catch((x) => toast(x.message, "err")));
   document.querySelector(".f-head").addEventListener("click", (e) => {
@@ -378,7 +593,7 @@
     renderChips();
     run();
   });
-  $("#fscope").addEventListener("click", (e) => { if (e.target.dataset.act === "unscope") { st.scope = ""; renderChips(); run(); } });
+  $("#fscope").addEventListener("click", (e) => { const a = e.target.dataset.act; if (a === "back") goBack(); else if (a === "unscope") { st.scope = ""; st.trail = []; renderChips(); run(); } });
 
   let saving = Promise.resolve();
   let saves = 0;
@@ -405,7 +620,12 @@
     const exts = st.cat.custom_exts;
     if (b.dataset.g) saveGroups(on.includes(b.dataset.g) ? on.filter((g) => g !== b.dataset.g) : [...on, b.dataset.g], exts);
     else if (b.dataset.x) saveGroups(on, exts.filter((x) => x !== b.dataset.x));
-    else if (b.dataset.act === "ext") {
+    else if (b.dataset.act === "mixed") {
+      st.mixed = !st.mixed;
+      localStorage.setItem("yaif.files.mixed", st.mixed ? "1" : "0");
+      renderChips();
+      run();
+    } else if (b.dataset.act === "ext") {
       const inp = document.createElement("input");
       inp.className = "input f-ext";
       inp.placeholder = "vd: txt, lsp";
@@ -427,14 +647,31 @@
   });
 
   document.addEventListener("keydown", (e) => {
-    if (!st.shown || e.ctrlKey || e.altKey || e.metaKey) return;
+    if (!st.shown || document.querySelector(".modal-backdrop:not(.hidden)")) return;
     const t = e.target;
+    if (menu) { if (e.key === "Escape") { closeMenu(); e.preventDefault(); return; } closeMenu(); }
+    const inBox = t.id === "fq";
+    const other = /^(INPUT|TEXTAREA|SELECT)$/.test(t.tagName) && !inBox;
+    if (e.ctrlKey && !e.altKey && !e.metaKey && !e.shiftKey && !other) {
+      const k = e.key.toLowerCase();
+      const marked = inBox ? t.selectionStart !== t.selectionEnd : String(getSelection());
+      if ((k === "c" || k === "x") && !marked && chosen().length) { e.preventDefault(); act(k === "c" ? "copy" : "cut"); }
+      else if (k === "a" && !inBox && st.total) {
+        e.preventDefault();
+        if (st.total > MAX_PICK) toast(`Có ${num(st.total)} mục, chỉ chọn được tối đa ${num(MAX_PICK)}.`, "err");
+        else { st.anchor = 0; choose(st.total - 1, "range"); }
+      }
+      return;
+    }
+    if (e.ctrlKey || e.altKey || e.metaKey) return;
+    if (!other && e.key === "F2" && chosen().length) { e.preventDefault(); act("rename"); return; }
+    if (!other && !inBox && e.key === "Delete" && chosen().length) { e.preventDefault(); act("delete"); return; }
     if (/^(INPUT|TEXTAREA|SELECT|BUTTON)$/.test(t.tagName) && t.id !== "fq") return;
     const step = Math.max(1, Math.floor($("#flist").clientHeight / ROW) - 1);
     const move = { ArrowDown: 1, ArrowUp: -1, PageDown: step, PageUp: -step }[e.key];
     if (move) {
       e.preventDefault();
-      if (st.total) choose(Math.max(0, Math.min(Math.min(st.total, MAX_ROWS) - 1, st.selIndex < 0 ? 0 : st.selIndex + move)));
+      if (st.total) choose(Math.max(0, Math.min(Math.min(st.total, MAX_ROWS) - 1, st.selIndex < 0 ? 0 : st.selIndex + move)), e.shiftKey ? "range" : "");
     } else if (e.key === "Enter") {
       e.preventDefault();
       if (typing) run(); // gõ xong bấm Enter ngay: tìm luôn, chưa mở gì
@@ -446,10 +683,12 @@
     }
   });
 
+  let imageHit = null;
   window.YAIF.files = {
     applyCatalog, catalogChanged, renderRootStatus,
     /** Cột chi tiết ảnh: tệp cùng thư mục với ảnh đang chọn. */
     nearImage(hit) {
+      imageHit = hit;
       const box = $("#insp-near");
       box.classList.toggle("hidden", !!hit.is_cloud);
       if (hit.is_cloud) return;

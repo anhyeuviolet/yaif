@@ -6,19 +6,22 @@ tên và không cần chỉ mục riêng cho từng kiểu tìm. Tên thật và
 đúng trang kết quả đang hiện.
 
 Khi kho đổi, ``refresh`` chỉ nạp phần mới: mục bị xoá / sửa được đánh dấu chết, mục mới nối
-vào cuối. Phần nối thêm lớn dần tới một ngưỡng thì nạp lại toàn bộ cho gọn.
+vào cuối (cả tệp lẫn thư mục). Phần nối thêm lớn tới một ngưỡng thì dồn lại ngay trong RAM.
+Với kho lớn, mảng được chép ra ``files.snap`` để lần mở sau khỏi đọc lại hàng triệu dòng SQL.
 """
 
 from __future__ import annotations
 
-import bisect
+import copy
+import json
 import os
 import re
 import sqlite3
 import threading
+import time
 from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Dict, List, Optional, Sequence, Tuple
 
@@ -26,15 +29,33 @@ import numpy as np
 
 from .filetypes import CUSTOM, GROUPS, OTHER, clean_exts, clean_groups, fold
 from .query import Parsed, Term, parse
-from .store import LOG_DIR, LOG_FILE, connect, root_key
+from .store import LOG_DIR, LOG_DIR_TIME, LOG_FILE, connect, root_key
 
 _GRP = {g.id: i for i, g in enumerate(GROUPS)}
-_SEP = "\x01"  # thay cho dấu \ khi sắp thư mục, để cả cây con nằm liền nhau
 SORTS = ("name", "size", "mtime", "path")
 # Dò song song từng đoạn của khối tên: NumPy nhả GIL khi so mảng.
 _CHUNK = 3_000_000
 _THREADS = min(8, max(1, (os.cpu_count() or 2) - 1))
 _chunks = ThreadPoolExecutor(_THREADS, thread_name_prefix="catfind")
+_ROWS = 50_000  # số dòng SQL đọc mỗi lần, để không giữ hàng triệu đối tượng Python cùng lúc
+SNAP_FORMAT = 1
+SAVE_EVERY = 60_000  # đổi chừng này mục thì chép lại bản chụp
+FEW = 40  # còn ít hơn 1/40 số dòng thì chỉ làm việc trên các dòng đó, nhanh hơn dò cả khối
+SAVE_GAP = 120.0  # hai lần chép cách nhau ít nhất chừng này giây
+SNAP_MIN = 200_000  # kho nhỏ thì đọc SQL đã đủ nhanh
+
+
+def _grown(old: np.ndarray, add: np.ndarray) -> np.ndarray:
+    """Nối thêm. Bộ đệm có chỗ trống sẵn nên thường không phải chép lại; các bản cũ vẫn dùng được vì
+    chúng chỉ nhìn phần đầu. Chỉ bản mới nhất được nối tiếp (có khoá ở ``refresh``)."""
+    n, m = len(old), len(add)
+    buf = old.base if isinstance(old.base, np.ndarray) and old.base.dtype == old.dtype else None
+    if buf is None or not buf.flags.writeable or buf.ndim != 1 or len(buf) < n + m \
+            or buf.__array_interface__["data"][0] != old.__array_interface__["data"][0]:
+        buf = np.empty(n + m + max(1024, n // 8), dtype=old.dtype)
+        buf[:n] = old
+    buf[n:n + m] = add
+    return buf[:n + m]
 
 
 class Blob:
@@ -60,9 +81,74 @@ class Blob:
         return self.data[self.off[i]:self.off[i + 1] - 1].tobytes()
 
     def extended(self, other: "Blob") -> "Blob":
-        b = Blob(np.concatenate([self.data, other.data]), np.concatenate([self.off, other.off[1:] + self.off[-1]]))
+        b = Blob(_grown(self.data, other.data), _grown(self.off, other.off[1:] + self.off[-1]))
         b._freq = self._freq
         return b
+
+    def kept(self, keep: np.ndarray) -> "Blob":
+        """Chỉ giữ các chuỗi được chọn."""
+        ln = np.diff(self.off)
+        off = np.zeros(int(np.count_nonzero(keep)) + 1, dtype=np.int64)
+        np.cumsum(ln[keep], out=off[1:])
+        return Blob(self.data[:self.off[-1]][np.repeat(keep, ln)], off)
+
+    def taken(self, rows: np.ndarray) -> "Blob":
+        ln = self.off[rows + 1] - self.off[rows]
+        off = np.zeros(len(rows) + 1, dtype=np.int64)
+        np.cumsum(ln, out=off[1:])
+        at = np.arange(int(off[-1])) + np.repeat(self.off[rows] - off[:-1], ln)
+        return Blob(self.data[at], off)
+
+    def rarity(self, word: str) -> int:
+        """Ước lượng thô: cặp byte hiếm nhất của từ xuất hiện bao nhiêu lần trong phần đầu của khối."""
+        pat = word.encode("utf-8", "surrogatepass")
+        freq = self._pairs()
+        return min((int(freq[pat[i] | (pat[i + 1] << 8)]) for i in range(len(pat) - 1)), default=1 << 40)
+
+    def order(self) -> np.ndarray:
+        """Thứ tự sắp xếp theo byte; chuỗi bằng nhau giữ thứ tự cũ.
+
+        So từng cụm 8 byte: cụm đầu phân được phần lớn, chỉ các chuỗi còn bằng nhau mới xét cụm kế."""
+        n = len(self)
+        if not n:
+            return np.zeros(0, dtype=np.int64)
+        ln = np.diff(self.off) - 1
+        pad = np.concatenate([self.data[:self.off[-1]], np.zeros(8, dtype=np.uint8)])
+        win = np.lib.stride_tricks.as_strided(pad, shape=(len(pad) - 7, 8), strides=(1, 1))
+
+        def word(rows: np.ndarray, k: int) -> np.ndarray:
+            left = ln[rows] - 8 * k
+            v = np.zeros(len(rows), dtype=np.uint64)
+            has = left > 0
+            r = rows[has]
+            w = np.ascontiguousarray(win[self.off[r] + 8 * k]).view(">u8").ravel().astype(np.uint64)
+            drop = (8 - np.minimum(left[has], 8)).astype(np.uint64) * np.uint64(8)
+            v[has] = (w >> drop) << drop
+            return v
+
+        key = word(np.arange(n), 0)
+        out = np.argsort(key, kind="stable")
+        s = key[out]
+        new = np.ones(n, dtype=bool)  # bắt đầu một nhóm bằng nhau
+        new[1:] = s[1:] != s[:-1]
+        at, k = np.arange(n), 0  # các vị trí còn phải xét
+        while True:
+            k += 1
+            first = np.flatnonzero(new)
+            size = np.diff(np.append(first, len(at)))
+            more = (size > 1) & (np.maximum.reduceat(ln[out[at]], first) > 8 * k)
+            if not more.any():
+                return out
+            pick = np.repeat(more, size)
+            group = np.repeat(np.arange(len(first)), size)[pick]
+            at = at[pick]
+            rows = out[at]
+            key = word(rows, k)
+            o = np.lexsort((key, group))
+            out[at] = rows[o]
+            key, group = key[o], group[o]
+            new = np.ones(len(at), dtype=bool)
+            new[1:] = (key[1:] != key[:-1]) | (group[1:] != group[:-1])
 
     def _rows(self, hit: np.ndarray) -> np.ndarray:
         """Vị trí byte -> mặt nạ chuỗi."""
@@ -87,9 +173,14 @@ class Blob:
             return out
         if cand is not None:
             rows = np.flatnonzero(cand)
-            if len(rows) <= 4000:
+            if len(rows) <= 400:
                 for i in rows:
                     out[i] = pat in self.get(i)
+                return out
+            if len(rows) <= len(self) // FEW:  # chép riêng các chuỗi còn lại ra rồi dò trên đó
+                part = self.taken(rows)
+                part._freq = self._pairs()
+                out[rows] = part._find(pat)
                 return out
         if size > _CHUNK * 3 // 2 and _THREADS > 1:
             self._pairs()
@@ -134,17 +225,17 @@ class Blob:
             hit = hit[self.data[hit + i] == pat[i]]
         return self._rows(hit)
 
-    def starts(self, text: str) -> np.ndarray:
+    def starts(self, text: str, cand: Optional[np.ndarray] = None) -> np.ndarray:
         """Mặt nạ các chuỗi bắt đầu bằng ``text``."""
-        return self._edge(text.encode("utf-8", "surrogatepass"), self.off[:-1])
+        return self._edge(text.encode("utf-8", "surrogatepass"), self.off[:-1], cand)
 
-    def ends(self, text: str) -> np.ndarray:
+    def ends(self, text: str, cand: Optional[np.ndarray] = None) -> np.ndarray:
         pat = text.encode("utf-8", "surrogatepass")
-        return self._edge(pat, self.off[1:] - 1 - len(pat))
+        return self._edge(pat, self.off[1:] - 1 - len(pat), cand)
 
-    def _edge(self, pat: bytes, at: np.ndarray) -> np.ndarray:
+    def _edge(self, pat: bytes, at: np.ndarray, cand: Optional[np.ndarray] = None) -> np.ndarray:
         ok = (self.off[1:] - 1 - self.off[:-1]) >= len(pat)
-        idx = np.flatnonzero(ok)
+        idx = np.flatnonzero(ok if cand is None else ok & cand)
         for i, b in enumerate(pat):
             idx = idx[self.data[at[idx] + i] == b]
         out = np.zeros(len(self), dtype=bool)
@@ -166,9 +257,9 @@ class Blob:
             if len(segs) == 1:
                 return out & self.equals(pat)
             if segs[0]:
-                out &= self.starts(segs[0])
+                out &= self.starts(segs[0], out)
             if segs[-1]:
-                out &= self.ends(segs[-1])
+                out &= self.ends(segs[-1], out)
             if len(segs) == 2:  # đầu*cuối: hai phần không được đè lên nhau
                 need = len(segs[0].encode("utf-8", "surrogatepass")) + len(segs[1].encode("utf-8", "surrogatepass"))
                 return out & ((self.off[1:] - 1 - self.off[:-1]) >= need)
@@ -191,18 +282,65 @@ class Blob:
         return out
 
 
+class Rank:
+    """Thứ hạng theo tên. Mục nối thêm được chèn vào giữa hạng của phần nền mà không sắp lại tất cả."""
+
+    def __init__(self, blob: Blob, order: Optional[np.ndarray] = None):
+        self.order = blob.order() if order is None else order
+        self.base = len(self.order)
+        self.values = np.empty(self.base, dtype=np.float64)
+        self.values[self.order] = np.arange(self.base)
+        self.tail: List[Tuple[bytes, int, int]] = []  # (tên, vị trí, chỗ chèn trong phần nền), đã xếp
+
+    def extended(self, blob: Blob) -> "Rank":
+        """``blob`` đã gồm các mục mới ở cuối."""
+        r = object.__new__(Rank)
+        r.order, r.base = self.order, self.base
+        new = sorted((blob.get(i), i) for i in range(len(self.values), len(blob)))
+        add, lo = [], 0
+        for name, i in new:
+            a, b = lo, self.base
+            while a < b:
+                mid = (a + b) // 2
+                if blob.get(self.order[mid]) <= name:
+                    a = mid + 1
+                else:
+                    b = mid
+            lo = a
+            add.append((name, i, a))
+        r.tail = sorted(self.tail + add)
+        v = np.concatenate([self.values, np.zeros(len(new))])  # chép riêng: hạng của phần đuôi sẽ được ghi lại
+        if r.tail:
+            m = len(r.tail)
+            at = np.fromiter((t[1] for t in r.tail), dtype=np.int64, count=m)
+            slot = np.fromiter((t[2] for t in r.tail), dtype=np.float64, count=m)
+            v[at] = slot - 1 + np.arange(1, m + 1) / (m + 1)
+        r.values = v
+        return r
+
+
 @dataclass
 class Dirs:
-    """Thư mục xếp sao cho mỗi cây con là một đoạn liền nhau."""
-
-    ids: np.ndarray  # id theo thứ tự này
-    keys: List[str]  # "<nguồn>\x01rel" với \ thay bằng \x01
+    ids: np.ndarray
+    parent: np.ndarray  # id thư mục cha, 0 = gốc nguồn
+    parent_ix: np.ndarray  # vị trí thư mục cha; gốc trỏ về chính nó, -1 = không có
+    root: np.ndarray
+    mtime: np.ndarray
+    alive: np.ndarray
     pfold: Blob
     nfold: Blob
-    root: np.ndarray
-    rank: np.ndarray  # thứ hạng theo đường dẫn đã bỏ dấu
-    by_id: np.ndarray  # vị trí khi xếp theo id
-    sorted_ids: np.ndarray
+    rank: Rank  # theo đường dẫn đã bỏ dấu
+    by_id: np.ndarray = field(default_factory=lambda: np.zeros(0, dtype=np.int64))
+    sorted_ids: np.ndarray = field(default_factory=lambda: np.zeros(0, dtype=np.int64))
+
+    def __post_init__(self):
+        # id lặp lại (thư mục đổi tên được nối thêm một dòng mới): dòng sau cùng là dòng đúng.
+        live = np.flatnonzero(self.alive)
+        o = live[np.argsort(self.ids[live], kind="stable")]
+        self.by_id, self.sorted_ids = o, self.ids[o]
+        self.parent_ix = self.index_of(self.parent)
+        top = np.flatnonzero(self.parent == 0)
+        self.parent_ix[top] = top
 
     def index_of(self, dir_ids: np.ndarray) -> np.ndarray:
         """id -> vị trí; -1 nếu không có."""
@@ -211,25 +349,36 @@ class Dirs:
         p = np.minimum(np.searchsorted(self.sorted_ids, dir_ids), len(self.sorted_ids) - 1)
         return np.where(self.sorted_ids[p] == dir_ids, self.by_id[p], -1).astype(np.int32)
 
-    def subtree(self, i: int) -> Tuple[int, int]:
-        k = self.keys[i]
-        return i, bisect.bisect_left(self.keys, k + "\x02", i)
+    def subtree(self, i: int) -> np.ndarray:
+        """Mặt nạ: thư mục ở vị trí ``i`` và mọi thư mục bên trong."""
+        m = np.zeros(len(self.ids), dtype=bool)
+        m[i] = True
+        if self.parent[i] == 0:  # cả nguồn
+            return self.alive & (self.root == self.root[i])
+        n = 1
+        while True:
+            m |= m[self.parent_ix] & self.alive  # thêm một tầng con; vị trí -1 chỉ gặp ở thư mục đã chết
+            k = int(np.count_nonzero(m))
+            if k == n:
+                return m
+            n = k
 
 
 @dataclass
 class Files:
     ids: np.ndarray
     names: Blob
-    dir_id: np.ndarray
     dir_ix: np.ndarray
     size: np.ndarray
     mtime: np.ndarray
     grp: np.ndarray
     ext: np.ndarray
     alive: np.ndarray
-    name_rank: np.ndarray
-    base: int  # số mục của lần nạp đầy đủ gần nhất
-    base_order: np.ndarray  # các mục đó xếp theo tên
+    rank: Rank
+
+    @property
+    def name_rank(self) -> np.ndarray:
+        return self.rank.values
 
 
 @dataclass
@@ -238,6 +387,7 @@ class Snapshot:
     files: Files
     exts: Dict[str, int]
     roots: Dict[int, str]
+    uid: str
     seq: int
     max_file: int
     max_dir: int
@@ -259,6 +409,41 @@ def crumbs(root: str, rel: str) -> List[dict]:
 
 
 _FCOLS = "id,dir,fold,ext,grp,size,mtime"
+_DCOLS = "id,parent,root,mtime,pfold,nfold"
+
+
+_IN = "(SELECT value FROM json_each(?))"
+
+
+def _ids(a: np.ndarray) -> str:
+    return json.dumps(a.tolist())
+
+
+def _table(con, sql: str, par: Sequence, kinds: Sequence) -> list:
+    """Đọc theo từng khúc thành các cột. ``kinds``: kiểu NumPy, "text" (khối chuỗi) hoặc hàm đổi giá trị."""
+    parts: List[list] = [[] for _ in kinds]
+    cur = con.execute(sql, par)
+    while True:
+        rows = cur.fetchmany(_ROWS)
+        if not rows:
+            break
+        for p, k, col in zip(parts, kinds, zip(*rows)):
+            if k == "text":
+                p.append(Blob.build(col))
+            elif isinstance(k, tuple):
+                p.append(np.fromiter(map(k[1], col), dtype=k[0], count=len(col)))
+            else:
+                p.append(np.fromiter(col, dtype=k, count=len(col)))
+    out = []
+    for p, k in zip(parts, kinds):
+        if k == "text":
+            off = [np.zeros(1, dtype=np.int64)]
+            for b in p:
+                off.append(b.off[1:] + off[-1][-1])
+            out.append(Blob(np.concatenate([b.data for b in p]) if p else np.zeros(0, dtype=np.uint8), np.concatenate(off)))
+        else:
+            out.append(np.concatenate(p) if p else np.zeros(0, dtype=k[0] if isinstance(k, tuple) else k))
+    return out
 
 
 class CatalogIndex:
@@ -270,15 +455,18 @@ class CatalogIndex:
         self._con: Optional[sqlite3.Connection] = None
         self._cache_lock = threading.Lock()
         self.full_loads = 0
+        self._saved_at = 0.0
+        self._unsaved = 0  # số mục đổi kể từ lần chép ra đĩa gần nhất
         self._pool = ThreadPoolExecutor(min(6, os.cpu_count() or 2), thread_name_prefix="catfind")
 
     # ------------------------------------------------------------ kết nối
     def close(self) -> None:
         self._pool.shutdown(wait=False)
-        with self._load_lock, self._con_lock:
-            if self._con is not None:
-                self._con.close()
-                self._con = None
+        with self._load_lock:
+            with self._con_lock:
+                if self._con is not None:
+                    self._con.close()
+                    self._con = None
             self._snap = None
 
     def _query(self, sql: str, par: Sequence = ()) -> list:
@@ -296,18 +484,33 @@ class CatalogIndex:
             con = connect(self.db, readonly=True)
             try:
                 con.execute("BEGIN")  # mọi SELECT dưới đây nhìn thấy cùng một thời điểm
-                if not con.execute("SELECT 1 FROM sqlite_master WHERE name='log'").fetchone():
+                if not con.execute("SELECT 1 FROM sqlite_master WHERE name='meta'").fetchone():
                     return False
+                first = self._snap is None
+                if first:
+                    self._open_saved(con)
                 old = self._snap
                 new = self._delta(con, old) if old is not None else None
                 if new is None:
                     new = self._full(con)
-                if new is old:
-                    return False
+                    self._save(new)
+                if new is self._snap:
+                    return first
                 self._snap = new
+                if self._unsaved > SAVE_EVERY and len(new.files.ids) >= SNAP_MIN and time.monotonic() - self._saved_at >= SAVE_GAP:
+                    # Dồn và chép ra đĩa mất vài giây với kho lớn, nên làm ở đây (luồng nền) thay vì lúc thoát app.
+                    self._snap = replace(new, **dict(zip(("dirs", "files"), self._compact(new.dirs, new.files))),
+                                         cache=OrderedDict())
+                    self._save(self._snap)
                 return True
             finally:
                 con.close()
+
+    def _open_saved(self, con) -> None:
+        """Dùng ngay dữ liệu của lần chạy trước nếu còn; ``refresh`` nạp phần đổi sau."""
+        saved = self._load_saved()
+        if saved is not None and saved.uid == self._uid(con):
+            self._snap = saved
 
     @staticmethod
     def _marks(con) -> Tuple[int, int, int]:
@@ -316,110 +519,194 @@ class CatalogIndex:
         return int(d.get("log", 0)), int(d.get("files", 0)), int(d.get("dirs", 0))
 
     @staticmethod
-    def _load_dirs(con) -> Dirs:
-        rows = con.execute("SELECT id,root,rel,pfold,nfold FROM dirs").fetchall()
-        rows = sorted(((f"{r[1]}{_SEP}{r[2]}".replace("\\", _SEP).rstrip(_SEP), r) for r in rows), key=lambda x: x[0])
-        keys = [k for k, _ in rows]
-        n = len(rows)
-        ids = np.fromiter((r[0] for _, r in rows), dtype=np.int64, count=n)
-        order = np.argsort(ids, kind="stable")
-        rank = np.empty(n, dtype=np.int64)
-        rank[sorted(range(n), key=lambda i: (rows[i][1][3], keys[i]))] = np.arange(n)
-        return Dirs(ids, keys, Blob.build([r[3] for _, r in rows]), Blob.build([r[4] for _, r in rows]),
-                    np.fromiter((r[1] for _, r in rows), dtype=np.int64, count=n), rank, order.astype(np.int64), ids[order])
-
-    @staticmethod
-    def _columns(rows: list, exts: Dict[str, int]) -> dict:
-        n = len(rows)
-
-        def col(i, t=np.int64):
-            return np.fromiter((r[i] for r in rows), dtype=t, count=n)
-
-        return {"ids": col(0), "dir_id": col(1), "names": Blob.build([r[2] for r in rows]),
-                "ext": np.fromiter((exts.setdefault(r[3], len(exts)) for r in rows), dtype=np.int32, count=n),
-                "grp": np.fromiter((_GRP.get(r[4], _GRP[OTHER]) for r in rows), dtype=np.uint8, count=n),
-                "size": col(5), "mtime": col(6)}
-
-    def _full(self, con) -> Snapshot:
-        seq, mf, md = self._marks(con)
-        exts: Dict[str, int] = {}
-        dirs = self._load_dirs(con)
-        rows = con.execute(f"SELECT {_FCOLS} FROM files").fetchall()
-        c = self._columns(rows, exts)
-        n = len(rows)
-        order = np.fromiter(sorted(range(n), key=lambda i: (rows[i][2], rows[i][0])), dtype=np.int64, count=n)
-        rank = np.empty(n, dtype=np.float64)
-        rank[order] = np.arange(n)
-        self.full_loads += 1
-        files = Files(dir_ix=dirs.index_of(c["dir_id"]), alive=np.ones(n, dtype=bool), name_rank=rank, base=n,
-                      base_order=order, **c)
-        return Snapshot(dirs, files, exts, self._load_roots(con), seq, mf, md)
+    def _uid(con) -> str:
+        r = con.execute("SELECT value FROM meta WHERE key='uid'").fetchone()
+        return str(r[0]) if r else ""
 
     @staticmethod
     def _load_roots(con) -> Dict[int, str]:
         return {int(i): str(p) for i, p in con.execute("SELECT id,path FROM roots")}
 
+    @staticmethod
+    def _read_files(con, exts: Dict[str, int], where: str = "", par: Sequence = ()) -> dict:
+        c = _table(con, f"SELECT {_FCOLS} FROM files {where}", par, (
+            np.int64, np.int64, "text", (np.int32, lambda e: exts.setdefault(e, len(exts))),
+            (np.uint8, lambda g: _GRP.get(g, _GRP[OTHER])), np.int64, np.int64))
+        return dict(zip(("ids", "dir_id", "names", "ext", "grp", "size", "mtime"), c))
+
+    @staticmethod
+    def _read_dirs(con, where: str = "", par: Sequence = ()) -> dict:
+        c = _table(con, f"SELECT {_DCOLS} FROM dirs {where}", par,
+                   (np.int64, (np.int64, lambda p: p or 0), np.int64, np.int64, "text", "text"))
+        return dict(zip(("ids", "parent", "root", "mtime", "pfold", "nfold"), c))
+
+    def _full(self, con) -> Snapshot:
+        seq, mf, md = self._marks(con)
+        exts: Dict[str, int] = {}
+        d = self._read_dirs(con)
+        dirs = Dirs(parent_ix=np.zeros(0), alive=np.ones(len(d["ids"]), dtype=bool), rank=Rank(d["pfold"]), **d)
+        c = self._read_files(con, exts)
+        self.full_loads += 1
+        files = Files(dir_ix=dirs.index_of(c.pop("dir_id")), alive=np.ones(len(c["ids"]), dtype=bool),
+                      rank=Rank(c["names"]), **c)
+        return Snapshot(dirs, files, exts, self._load_roots(con), self._uid(con), seq, mf, md)
+
     def _delta(self, con, old: Snapshot) -> Optional[Snapshot]:
         """None: phải nạp lại từ đầu."""
         seq, mf, md = self._marks(con)
         roots = self._load_roots(con)
+        if self._uid(con) != old.uid:
+            return None  # kho đã được tạo lại
         if (seq, mf, md) == (old.seq, old.max_file, old.max_dir) and roots == old.roots:
             return old
         if seq < old.seq or mf < old.max_file or md < old.max_dir:
-            return None  # kho đã được tạo lại
+            return None
         if seq > old.seq:
             first = con.execute("SELECT min(seq) FROM log").fetchone()[0]
             if first is None or first > old.seq + 1:
                 return None  # nhật ký đã bị cắt bớt
-        f = old.files
-        touched = [r[0] for r in con.execute("SELECT DISTINCT ref FROM log WHERE seq>? AND kind=?", (old.seq, LOG_FILE))]
-        dirs_changed = md != old.max_dir or con.execute(
-            "SELECT 1 FROM log WHERE seq>? AND kind=? LIMIT 1", (old.seq, LOG_DIR)).fetchone() is not None
-        added = con.execute("SELECT count(*) FROM files WHERE id>?", (old.max_file,)).fetchone()[0]
-        extra = len(f.ids) - f.base + added + len(touched)
-        if extra > max(20_000, f.base // 5):
-            return None
+        f, d = old.files, old.dirs
 
-        dirs = self._load_dirs(con) if dirs_changed else old.dirs
+        def touched(kind: int, top: int) -> np.ndarray:
+            return np.fromiter((r[0] for r in con.execute(
+                "SELECT DISTINCT ref FROM log WHERE seq>? AND kind=? AND ref<=?", (old.seq, kind, top))), dtype=np.int64)
+
+        tf, td, tt = touched(LOG_FILE, old.max_file), touched(LOG_DIR, old.max_dir), touched(LOG_DIR_TIME, old.max_dir)
+        added = con.execute("SELECT count(*) FROM files WHERE id>?", (old.max_file,)).fetchone()[0]
+        if added + len(tf) > max(20_000, len(f.ids) // 3):
+            return None
+        self._unsaved += added + seq - old.seq  # tính cả dòng log: log bị cắt trước khi chép thì lần sau phải đọc lại hết
+
+        if len(td) or md != old.max_dir:
+            new = self._read_dirs(con, f"WHERE id>? OR id IN {_IN}", (old.max_dir, _ids(td)))
+            alive = d.alive.copy()
+            moved = d.index_of(td)
+            moved = moved[moved >= 0]
+            alive[moved] = False
+            pfold = d.pfold.extended(new["pfold"])
+            dirs = Dirs(ids=_grown(d.ids, new["ids"]), parent=_grown(d.parent, new["parent"]), parent_ix=np.zeros(0),
+                        root=_grown(d.root, new["root"]), mtime=_grown(d.mtime, new["mtime"]),
+                        alive=_grown(alive, np.ones(len(new["ids"]), dtype=bool)), pfold=pfold,
+                        nfold=d.nfold.extended(new["nfold"]),
+                        rank=d.rank.extended(pfold) if self._few(d.rank, pfold) else None)
+            dir_ix = f.dir_ix
+            if len(moved):  # thư mục đổi tên sang dòng mới: tệp bên trong trỏ theo
+                to = np.arange(len(d.ids) + 1, dtype=np.int32)
+                to[-1] = -1  # tệp chưa có thư mục
+                to[moved] = dirs.index_of(d.ids[moved])
+                dir_ix = to[dir_ix]
+        else:
+            dirs, dir_ix = d, f.dir_ix
+        if len(tt):
+            did, when = _table(con, f"SELECT id,mtime FROM dirs WHERE id IN {_IN}", (_ids(tt),), (np.int64, np.int64))
+            at = dirs.index_of(did)
+            dirs = copy.copy(dirs)
+            dirs.mtime = np.array(dirs.mtime)
+            dirs.mtime[at[at >= 0]] = when[at >= 0]
+
         exts = dict(old.exts)
-        rows = con.execute(f"SELECT {_FCOLS} FROM files WHERE id>?", (old.max_file,)).fetchall()
-        for i in range(0, len(touched), 500):
-            part = [x for x in touched[i:i + 500] if x <= old.max_file]
-            rows += con.execute(f"SELECT {_FCOLS} FROM files WHERE id IN ({','.join('?' * len(part))})", part).fetchall()
-        c = self._columns(rows, exts)
-        alive = f.alive.copy()
-        if touched:
-            alive[np.isin(f.ids, np.asarray(touched, dtype=np.int64))] = False
-        dir_id = np.concatenate([f.dir_id, c["dir_id"]])
-        files = Files(
-            ids=np.concatenate([f.ids, c["ids"]]), names=f.names.extended(c["names"]), dir_id=dir_id,
-            dir_ix=dirs.index_of(dir_id) if dirs_changed else np.concatenate([f.dir_ix, dirs.index_of(c["dir_id"])]),
-            size=np.concatenate([f.size, c["size"]]), mtime=np.concatenate([f.mtime, c["mtime"]]),
-            grp=np.concatenate([f.grp, c["grp"]]), ext=np.concatenate([f.ext, c["ext"]]),
-            alive=np.concatenate([alive, np.ones(len(rows), dtype=bool)]), name_rank=f.name_rank, base=f.base,
-            base_order=f.base_order)
-        files.name_rank = self._rank_tail(files)
-        return Snapshot(dirs, files, exts, roots, seq, mf, md)
+        c = self._read_files(con, exts, f"WHERE id>? OR id IN {_IN}", (old.max_file, _ids(tf)))
+        files = replace(f, dir_ix=dir_ix)
+        if len(tf):
+            files.alive = f.alive.copy()
+            files.alive[np.isin(f.ids, tf)] = False
+        n = len(c["ids"])
+        if n:
+            files = Files(
+                ids=_grown(files.ids, c["ids"]), names=files.names.extended(c["names"]),
+                dir_ix=_grown(files.dir_ix, dirs.index_of(c["dir_id"])), size=_grown(files.size, c["size"]),
+                mtime=_grown(files.mtime, c["mtime"]), grp=_grown(files.grp, c["grp"]), ext=_grown(files.ext, c["ext"]),
+                alive=_grown(files.alive, np.ones(n, dtype=bool)), rank=files.rank)
+            files.rank = f.rank.extended(files.names) if self._few(f.rank, files.names) else None
+        if files.rank is None or dirs.rank is None or np.count_nonzero(~files.alive) > max(20_000, len(files.ids) // 10) \
+                or np.count_nonzero(~dirs.alive) > max(20_000, len(dirs.ids) // 10):
+            dirs, files = self._compact(dirs, files)
+        return Snapshot(dirs, files, exts, roots, old.uid, seq, mf, md)
 
     @staticmethod
-    def _rank_tail(f: Files) -> np.ndarray:
-        """Chèn các mục nối thêm vào giữa thứ hạng tên của phần nền mà không phải sắp lại tất cả."""
-        n = len(f.ids)
-        rank = np.empty(n, dtype=np.float64)
-        rank[:f.base] = f.name_rank[:f.base]
-        tail = sorted((f.names.get(i), int(f.ids[i]), i) for i in range(f.base, n))
-        lo = 0
-        for j, (name, _id, i) in enumerate(tail):
-            a, b = lo, f.base
-            while a < b:
-                mid = (a + b) // 2
-                if f.names.get(f.base_order[mid]) <= name:
-                    a = mid + 1
-                else:
-                    b = mid
-            lo = a
-            rank[i] = a - 1 + (j + 1) / (len(tail) + 1)
-        return rank
+    def _few(r: Rank, blob: Blob) -> bool:
+        """Chèn từng mục là vòng lặp Python (khoảng 25 µs mỗi mục, giữ GIL): nhiều quá thì xếp lại cả khối."""
+        return len(blob) - len(r.values) <= 10_000 and len(blob) - r.base <= 60_000
+
+    @staticmethod
+    def _compact(d: Dirs, f: Files) -> Tuple[Dirs, Files]:
+        """Bỏ các dòng chết và xếp lại hạng, không cần đọc SQL."""
+        k = d.alive
+        to = np.full(len(k) + 1, -1, dtype=np.int32)
+        to[:-1][k] = np.arange(int(np.count_nonzero(k)), dtype=np.int32)
+        pfold = d.pfold.kept(k)
+        dirs = Dirs(ids=d.ids[k], parent=d.parent[k], parent_ix=np.zeros(0), root=d.root[k], mtime=d.mtime[k],
+                    alive=np.ones(int(np.count_nonzero(k)), dtype=bool), pfold=pfold, nfold=d.nfold.kept(k), rank=Rank(pfold))
+        a = f.alive
+        names = f.names.kept(a)
+        names._freq = f.names._freq
+        return dirs, Files(ids=f.ids[a], names=names, dir_ix=to[f.dir_ix[a]], size=f.size[a], mtime=f.mtime[a], grp=f.grp[a],
+                           ext=f.ext[a], alive=np.ones(len(names), dtype=bool), rank=Rank(names))
+
+    # ------------------------------------------------------------ bản chụp trên đĩa
+    @property
+    def _snap_file(self) -> Path:
+        return self.db.with_suffix(".snap")
+
+    def _save(self, s: Snapshot) -> None:
+        """Chỉ để mở nhanh hơn; ghi lỗi thì lần sau đọc lại từ kho."""
+        if len(s.files.ids) < SNAP_MIN:
+            return
+        now = time.monotonic()
+        if self._saved_at and now - self._saved_at < SAVE_GAP:
+            self._unsaved = SAVE_EVERY + 1  # đang quét lần đầu, số tệp tăng liên tục: để lần sau
+            return
+        self._saved_at = now
+        self._unsaved = 0  # kể cả khi ghi lỗi (đầy đĩa): lần sau mới thử lại
+        for f in self.db.parent.glob(self._snap_file.name + ".*"):  # sót lại từ lần bị tắt ngang
+            try:
+                if time.time() - f.stat().st_mtime > 3600:
+                    f.unlink()
+            except OSError:
+                pass
+        try:
+            if s.files.rank.tail or s.dirs.rank.tail or not s.files.alive.all() or not s.dirs.alive.all():
+                s = replace(s, **dict(zip(("dirs", "files"), self._compact(s.dirs, s.files))))
+            d, f = s.dirs, s.files
+            cols = {"d.ids": d.ids, "d.parent": d.parent, "d.root": d.root, "d.mtime": d.mtime, "d.pd": d.pfold.data,
+                    "d.po": d.pfold.off, "d.nd": d.nfold.data, "d.no": d.nfold.off, "d.order": d.rank.order,
+                    "f.ids": f.ids, "f.nd": f.names.data, "f.no": f.names.off, "f.dir": f.dir_ix, "f.size": f.size,
+                    "f.mtime": f.mtime, "f.grp": f.grp, "f.ext": f.ext, "f.order": f.rank.order}
+            head = json.dumps({"v": SNAP_FORMAT, "groups": list(_GRP), "uid": s.uid, "seq": s.seq, "mf": s.max_file,
+                               "md": s.max_dir, "roots": s.roots, "exts": s.exts,
+                               "cols": [(k, a.dtype.str, len(a)) for k, a in cols.items()]}).encode()
+            tmp = self._snap_file.with_suffix(f".snap.{os.getpid()}")
+            try:
+                with open(tmp, "wb") as fh:
+                    fh.write(len(head).to_bytes(8, "little") + head)
+                    for a in cols.values():
+                        fh.write(memoryview(np.ascontiguousarray(a)).cast("B"))
+                os.replace(tmp, self._snap_file)
+            finally:
+                if tmp.exists():
+                    tmp.unlink()
+        except (OSError, ValueError, MemoryError):
+            pass
+
+    def _load_saved(self) -> Optional[Snapshot]:
+        try:
+            with open(self._snap_file, "rb") as fh:
+                h = json.loads(fh.read(int.from_bytes(fh.read(8), "little")))
+                if h["v"] != SNAP_FORMAT or h["groups"] != list(_GRP):
+                    return None
+                if fh.tell() + sum(np.dtype(t).itemsize * n for _k, t, n in h["cols"]) != os.fstat(fh.fileno()).st_size:
+                    return None
+                c = {k: np.fromfile(fh, dtype=t, count=n) for k, t, n in h["cols"]}
+            pf = Blob(c["d.pd"], c["d.po"])
+            nd, nf = len(c["d.ids"]), len(c["f.ids"])
+            dirs = Dirs(ids=c["d.ids"], parent=c["d.parent"], parent_ix=np.zeros(0), root=c["d.root"], mtime=c["d.mtime"],
+                        alive=np.ones(nd, dtype=bool), pfold=pf, nfold=Blob(c["d.nd"], c["d.no"]), rank=Rank(pf, c["d.order"]))
+            names = Blob(c["f.nd"], c["f.no"])
+            files = Files(ids=c["f.ids"], names=names, dir_ix=c["f.dir"], size=c["f.size"], mtime=c["f.mtime"], grp=c["f.grp"],
+                          ext=c["f.ext"], alive=np.ones(nf, dtype=bool), rank=Rank(names, c["f.order"]))
+            return Snapshot(dirs, files, h["exts"], {int(k): v for k, v in h["roots"].items()}, h["uid"], h["seq"], h["mf"], h["md"])
+        except Exception:  # tệp hỏng kiểu gì cũng chỉ có nghĩa là phải đọc lại từ kho
+            return None
 
     # ------------------------------------------------------------ mặt nạ
     def _cached(self, s: Snapshot, kind: str, text: str, make) -> np.ndarray:
@@ -482,63 +769,112 @@ class CatalogIndex:
             return self._cached(s, "dglob", t.text, lambda: d.nfold.glob(t.text))
         return self._cached(s, "dword", t.text, lambda: d.pfold.find(t.text))
 
-    def _file_mask(self, s: Snapshot, t: Term, cur: np.ndarray) -> np.ndarray:
+    def _file_mask(self, s: Snapshot, t: Term, cur: Optional[np.ndarray], rows: Optional[np.ndarray] = None) -> np.ndarray:
+        """Tệp nào khớp ``t``. Xét mọi tệp (``cur``: các tệp còn cần xét, ngoài ra trả gì cũng được),
+        hoặc chỉ các vị trí ``rows``; mặt nạ trả về dài bằng phần được xét."""
         f = s.files
+
+        def at(a: np.ndarray) -> np.ndarray:
+            return a if rows is None else a[rows]
+
+        n = len(f.ids) if rows is None else len(rows)
         if t.kind == "all":
-            return np.ones(len(f.ids), dtype=bool)
+            return np.ones(n, dtype=bool)
         if t.kind == "ext":
-            codes = [s.exts[e] for e in t.exts if e in s.exts]
-            return np.isin(f.ext, np.asarray(codes, dtype=np.int32))
+            lut = np.zeros(len(s.exts) + 1, dtype=bool)
+            lut[[s.exts[e] for e in t.exts if e in s.exts]] = True
+            return lut[at(f.ext)]
         if t.kind in ("size", "mtime"):
-            v = getattr(f, t.kind)
-            m = np.ones(len(v), dtype=bool)
+            v = at(getattr(f, t.kind))
+            m = np.ones(n, dtype=bool)
             if t.lo is not None:
                 m &= v >= t.lo
             if t.hi is not None:
                 m &= v < t.hi
             return m
+
+        def names(want: np.ndarray, whole, part) -> np.ndarray:
+            """Dò tên cho các dòng ``want``: chép riêng ra nếu còn ít, không thì dò cả khối."""
+            k = np.flatnonzero(want)
+            if rows is None and len(k) > n // FEW:
+                return whole()
+            out = np.zeros(n, dtype=bool)
+            if len(k):
+                sub = f.names.taken(k if rows is None else rows[k])
+                sub._freq = f.names._pairs()
+                out[k] = part(sub)
+            return out
+
+        every = np.ones(n, dtype=bool) if cur is None else cur
         if t.kind == "glob":
-            return f.names.glob(t.text, cur)
+            return names(every, lambda: f.names.glob(t.text, cur), lambda b: b.glob(t.text))
+        dix = at(f.dir_ix)
         if t.kind == "full":
-            whole = self._cached(s, "path", f"{t.text}\\{t.tail}", lambda: self._dirs_with(s, f"{t.text}\\{t.tail}")) \
-                if not t.exts else np.zeros(len(s.dirs.ids), dtype=bool)
             ends = self._cached(s, "ends", t.text, lambda: self._dirs_ending(s, t.text))
-            here = ends[f.dir_ix]
-            return whole[f.dir_ix] | (f.names.glob(t.tail, cur & here) if t.exts else here & f.names.starts(t.tail))
+            here = ends[dix] & every
+            if t.exts:
+                return names(here, lambda: f.names.glob(t.tail, here), lambda b: b.glob(t.tail))
+            text = f"{t.text}\\{t.tail}"
+            whole = self._cached(s, "path", text, lambda: self._dirs_with(s, text))
+            return whole[dix] | names(here, lambda: f.names.starts(t.tail, here), lambda b: b.starts(t.tail))
         dm = self._dir_mask(s, t)
-        in_dir = dm[f.dir_ix] if len(dm) else np.zeros(len(f.ids), dtype=bool)
+        in_dir = dm[dix] if len(dm) else np.zeros(n, dtype=bool)
         if t.kind == "path":
             return in_dir
-        # Đã lọc còn ít thì chỉ xem các mục còn lại; còn nhiều thì quét cả khối và nhớ lại.
-        rest = cur & ~in_dir
-        if ("name", t.text) not in s.cache and np.count_nonzero(rest) <= 4000:
-            return in_dir | f.names.find(t.text, rest)
-        return in_dir | self._cached(s, "name", t.text, lambda: f.names.find(t.text))
+        known = s.cache.get(("name", t.text))
+        if known is not None:
+            return in_dir | at(known)
+        return in_dir | names(every & ~in_dir, lambda: self._cached(s, "name", t.text, lambda: f.names.find(t.text)),
+                              lambda b: b.find(t.text))
 
     def _group_mask(self, s: Snapshot, groups: Sequence[str], custom: Sequence[str]) -> np.ndarray:
+        """Các tệp còn sống thuộc nhóm đang bật. Bên gọi không được sửa mảng trả về."""
         f = s.files
-        lut = np.zeros(256, dtype=bool)
-        lut[[_GRP[g] for g in clean_groups(groups)]] = True
-        m = lut[f.grp]
-        codes = [s.exts[e] for e in clean_exts(custom) if e in s.exts]
-        if codes:
-            m = m | np.isin(f.ext, np.asarray(codes, dtype=np.int32))
-        return m & f.alive & (f.dir_ix >= 0)
+        groups, custom = clean_groups(groups), clean_exts(custom)
+
+        def make() -> np.ndarray:
+            lut = np.zeros(256, dtype=bool)
+            lut[[_GRP[g] for g in groups]] = True
+            m = lut[f.grp]
+            codes = [s.exts[e] for e in custom if e in s.exts]
+            if codes:
+                more = np.zeros(len(s.exts) + 1, dtype=bool)
+                more[codes] = True
+                m |= more[f.ext]
+            return m & f.alive & (f.dir_ix >= 0)
+
+        return self._cached(s, "group", "|".join(groups) + "#" + "|".join(custom), make)
 
     def _prefetch(self, s: Snapshot, p: Parsed) -> None:
-        """Dò song song mọi từ của câu (NumPy nhả GIL khi so mảng); kết quả nằm trong bộ nhớ đệm."""
+        """Dò song song mọi từ của câu trên tên thư mục (NumPy nhả GIL khi so mảng). Tên tệp thì không: từ
+        hiếm nhất được dò trước, các từ sau chỉ phải xem phần còn lại."""
         words = list(dict.fromkeys(t.text for alts in p.clauses for t in alts if t.kind == "word"))
         if len(words) < 2:
             return
-        jobs = [self._pool.submit(self._cached, s, "name", w, lambda w=w: s.files.names.find(w)) for w in words]
-        jobs += [self._pool.submit(self._cached, s, "dword", w, lambda w=w: s.dirs.pfold.find(w)) for w in words]
+        jobs = [self._pool.submit(self._cached, s, "dword", w, lambda w=w: s.dirs.pfold.find(w)) for w in words]
         for j in jobs:
             j.result()
 
     # ------------------------------------------------------------ tìm
     def _snapshot(self) -> Optional[Snapshot]:
-        if self._snap is None:
-            self.refresh()
+        while self._snap is None:
+            # Luồng nền có thể đang nạp phần đổi: bản cũ được đưa ra dùng trước đó, nên không chờ khoá tới cùng.
+            if not self._load_lock.acquire(timeout=0.05):
+                continue
+            try:
+                if self._snap is None and self.db.exists():
+                    con = connect(self.db, readonly=True)
+                    try:
+                        self._open_saved(con)
+                    except sqlite3.Error:
+                        pass
+                    finally:
+                        con.close()
+            finally:
+                self._load_lock.release()
+            if self._snap is None:
+                self.refresh()
+            break
         return self._snap
 
     def ready(self) -> bool:
@@ -558,11 +894,11 @@ class CatalogIndex:
                 best = (rid, rk)
         if best is None:
             return None
-        row = self._query("SELECT id,rel FROM dirs WHERE root=? AND parent IS NULL", (best[0],))
+        row = self._query("SELECT id,rel FROM dirs WHERE +root=? AND parent IS NULL", (best[0],))
         for part in [p for p in k[len(best[1]):].split("\\") if p]:
             if not row:
                 return None
-            row = [(i, r) for i, n, r in self._query("SELECT id,name,rel FROM dirs WHERE parent=?", (row[0][0],))
+            row = [(i, r) for i, n, r in self._query("SELECT id,name,rel FROM dirs WHERE parent=? AND nfold=?", (row[0][0], fold(part)))
                    if os.path.normcase(n) == part][:1]
         if not row:
             return None
@@ -570,10 +906,10 @@ class CatalogIndex:
         return (ix, best[0], str(row[0][1])) if ix >= 0 else None
 
     def search(self, q: str, groups: Sequence[str], custom_exts: Sequence[str] = (), sort: str = "mtime",
-               desc: bool = True, limit: int = 200, offset: int = 0, scope: str = "") -> dict:
-        """Ném ``QueryError`` nếu câu tìm sai."""
+               desc: bool = True, limit: int = 200, offset: int = 0, scope: str = "", mixed: bool = False) -> dict:
+        """Ném ``QueryError`` nếu câu tìm sai. ``mixed``: thư mục khớp tên nằm chung kết quả với tệp."""
         p = parse(q)
-        out = {"items": [], "total": 0, "words": p.words, "folders": p.folders}
+        out = {"items": [], "total": 0, "folder_total": 0, "words": p.words, "folders": p.folders}
         s = self._snapshot()
         if s is None:
             return out
@@ -584,9 +920,15 @@ class CatalogIndex:
             if loc is None:
                 return out
             span = s.dirs.subtree(loc[0])
-        ix, total = (self._folders if p.folders else self._files)(s, p, groups, custom_exts, sort, desc, limit, offset, span)
-        out["total"] = total
-        out["items"] = self._folder_items(s, ix) if p.folders else self._file_items(s, ix)
+            span[loc[0]] = True
+        di = fi = np.zeros(0, dtype=np.int64)
+        # Câu trống là danh sách tệp mới nhất: thêm thư mục vào đó thì mỗi tệp vừa lưu hiện thành hai dòng.
+        if p.folders or (mixed and p.names_something() and not p.files):
+            di = self._folder_hits(s, p, span, loc[0] if scope else -1)
+        if not p.folders:
+            fi = self._file_hits(s, p, groups, custom_exts, span)
+        out["folder_total"], out["total"] = int(len(di)), int(len(di) + len(fi))
+        out["items"] = self._merge(s, di, fi, sort, desc, limit, offset)
         return out
 
     @staticmethod
@@ -607,52 +949,105 @@ class CatalogIndex:
             order = order[::-1]
         return idx[order[offset:need]]
 
-    def _files(self, s: Snapshot, p: Parsed, groups, custom, sort, desc, limit, offset, span):
+    def _file_hits(self, s: Snapshot, p: Parsed, groups, custom, span) -> np.ndarray:
         f = s.files
         m = self._group_mask(s, groups, custom)
-        if span:
-            m &= (f.dir_ix >= span[0]) & (f.dir_ix < span[1])
+        if span is not None:
+            m = m & span[f.dir_ix]
         self._prefetch(s, p)
-        # Điều kiện rẻ trước, ký tự đại diện sau cùng.
+        # Điều kiện rẻ trước, từ hiếm trước, ký tự đại diện sau cùng.
         cost = {"ext": 0, "size": 0, "mtime": 0, "all": 0, "path": 1, "word": 1, "full": 2, "glob": 2}
-        for alts in sorted(p.clauses, key=lambda a: max(cost[t.kind] for t in a)):
-            c = np.zeros(len(m), dtype=bool)
+        rows: Optional[np.ndarray] = None
+        for alts in sorted(p.clauses, key=lambda a: (max(cost[t.kind] for t in a), max(t.neg for t in a), sum(
+                f.names.rarity(t.text) if t.kind == "word" else 0 for t in a))):
+            if rows is None:
+                k = np.flatnonzero(m)
+                rows = k if len(k) <= len(m) // FEW else None
+            c = np.zeros(len(m) if rows is None else len(rows), dtype=bool)
             for t in alts:
-                x = self._file_mask(s, t, m)
+                x = self._file_mask(s, t, m if rows is None else None, rows)
                 c |= ~x if t.neg else x
-            m &= c
-        idx = np.flatnonzero(m)
-        keys = {"size": [f.size, f.name_rank, f.ids], "mtime": [f.mtime, f.name_rank, f.ids],
-                "name": [f.name_rank, f.ids]}.get(sort)
-        if keys is None:
-            # Gộp hai khoá thành một số: hạng thư mục rồi tới hạng tên.
-            pr = np.full(len(f.ids), -1.0)
-            pr[idx] = s.dirs.rank[f.dir_ix[idx]] * float(f.base + 2) + f.name_rank[idx] + 1
-            keys = [pr, f.ids]
-        return self._page(idx, keys, desc, limit, offset), int(len(idx))
+            if rows is None:
+                m = m & c
+            else:
+                rows = rows[c]
+        return np.flatnonzero(m) if rows is None else rows
 
-    def _folders(self, s: Snapshot, p: Parsed, groups, custom, sort, desc, limit, offset, span):
+    def _folder_hits(self, s: Snapshot, p: Parsed, span, top: int) -> np.ndarray:
         d = s.dirs
-        m = np.asarray([_SEP in k for k in d.keys], dtype=bool) if d.keys else np.zeros(0, dtype=bool)
-        if span:
-            m[:span[0]] = False
-            m[span[1]:] = False
-        named = np.zeros(len(m), dtype=bool)
+        m = d.alive & (d.parent != 0) if span is None else d.alive & (d.parent != 0) & span
+        if top >= 0:
+            m[top] = False  # chính thư mục đang tìm bên trong
+        named, need = np.zeros(len(m), dtype=bool), False
         for alts in p.clauses:
             c = np.zeros(len(m), dtype=bool)
             for t in alts:
-                x = np.ones(len(m), dtype=bool) if t.kind == "all" else self._dir_mask(s, t)
+                if t.kind == "all":
+                    x = np.ones(len(m), dtype=bool)
+                elif t.kind in ("ext", "size"):  # thư mục không có đuôi và kích thước
+                    c |= t.neg
+                    continue
+                elif t.kind == "mtime":
+                    x = np.ones(len(m), dtype=bool)
+                    if t.lo is not None:
+                        x &= d.mtime >= t.lo
+                    if t.hi is not None:
+                        x &= d.mtime < t.hi
+                elif t.kind == "full":  # du an\\sofa: thư mục có tên bắt đầu như phần cuối
+                    ends = self._cached(s, "ends", t.text, lambda t=t: self._dirs_ending(s, t.text))
+                    nm = d.nfold.glob(t.tail) if t.exts else d.nfold.starts(t.tail)
+                    x = nm & (d.parent_ix >= 0) & ends[d.parent_ix]
+                else:
+                    x = self._dir_mask(s, t)
                 c |= ~x if t.neg else x
                 if t.kind == "word" and not t.neg:
                     named |= d.nfold.find(t.text)
+                    need = True
             m &= c
-        if p.words:
+        if need:
             m &= named  # tên thư mục phải khớp ít nhất một từ, không kéo theo mọi thư mục con
-        idx = np.flatnonzero(m)
-        return self._page(idx, [d.rank], bool(desc and sort in ("name", "path")), limit, offset), int(len(idx))
+        return np.flatnonzero(m)
+
+    def _merge(self, s: Snapshot, di: np.ndarray, fi: np.ndarray, sort: str, desc: bool, limit: int, offset: int) -> List[dict]:
+        """Một trang gồm cả thư mục lẫn tệp. Theo ngày thì trộn; theo tên thì thư mục đứng trước như Explorer;
+        theo kích thước thì thư mục đứng cuối vì không có kích thước."""
+        d, f = s.dirs, s.files
+        if sort == "mtime" and len(di) and len(fi):
+            need = offset + limit
+            if need < len(fi) // 4:  # phần đầu của danh sách trộn chỉ lấy từ phần đầu của mỗi bên
+                fi = self._page(fi, [f.mtime, f.name_rank, f.ids], desc, need, 0)
+            if need < len(di) // 4:
+                di = self._page(di, [d.mtime, d.rank.values, d.ids], desc, need, 0)
+            n = len(di)
+            both = np.arange(n + len(fi))
+            t = np.concatenate([d.mtime[di], f.mtime[fi]])
+            r = np.concatenate([d.rank.values[di] - len(d.ids) - 1, f.name_rank[fi]])
+            pick = self._page(both, [t, r, both], desc, limit, offset)
+            a = iter(self._folder_items(s, di[pick[pick < n]], True))
+            b = iter(self._file_items(s, fi[pick[pick >= n] - n], True))
+            return [x for x in (next(a) if k < n else next(b) for k in pick) if x is not None]
+        dkeys = [d.mtime, d.rank.values] if sort == "mtime" else [d.rank.values]
+        ddesc = desc and sort != "size"
+        if sort in ("name", "path"):
+            fkeys = [f.name_rank, f.ids]
+            if sort == "path":
+                fkeys.insert(0, d.rank.values[f.dir_ix])
+        else:
+            fkeys = [f.size if sort == "size" else f.mtime, f.name_rank, f.ids]
+        first, second = ("f", "d") if sort == "size" else ("d", "f")
+        out: List[dict] = []
+        for kind in (first, second):
+            ix, keys, ds = (di, dkeys, ddesc) if kind == "d" else (fi, fkeys, desc)
+            if offset < len(ix) and limit > 0:
+                pg = self._page(ix, keys, ds, limit, offset)
+                out += self._folder_items(s, pg) if kind == "d" else self._file_items(s, pg)
+                limit -= len(pg)
+            offset = max(0, offset - len(ix))
+        return out
 
     # ------------------------------------------------------------ dựng kết quả
-    def _file_items(self, s: Snapshot, ix: np.ndarray) -> List[dict]:
+    def _file_items(self, s: Snapshot, ix: np.ndarray, gaps: bool = False) -> List[dict]:
+        """``gaps``: mục vừa bị xoá trả về None thay vì bỏ qua."""
         ids = [int(i) for i in s.files.ids[ix]]
         got = {}
         for k in range(0, len(ids), 500):
@@ -664,6 +1059,8 @@ class CatalogIndex:
         for i in ids:
             r = got.get(i)
             if r is None:  # vừa bị xoá sau lần nạp gần nhất
+                if gaps:
+                    out.append(None)
                 continue
             root = s.roots.get(r[6], "")
             folder = join_path(root, r[7])
@@ -671,13 +1068,16 @@ class CatalogIndex:
                         "path": folder.rstrip("\\") + "\\" + r[1], "root": root, "rel": r[7]})
         return out
 
-    def _folder_items(self, s: Snapshot, ix: np.ndarray) -> List[dict]:
+    def _folder_items(self, s: Snapshot, ix: np.ndarray, gaps: bool = False) -> List[dict]:
         out = []
         for i in ix:
-            for name, root, rel in self._query("SELECT name,root,rel FROM dirs WHERE id=?", (int(s.dirs.ids[i]),)):
+            rows = self._query("SELECT name,root,rel,mtime FROM dirs WHERE id=?", (int(s.dirs.ids[i]),))
+            if not rows and gaps:
+                out.append(None)
+            for name, root, rel, mtime in rows:
                 full = join_path(s.roots.get(root, ""), rel)
                 parent = rel.rpartition("\\")[0]
-                out.append({"name": name, "ext": "", "group": "folder", "size": 0, "mtime": 0,
+                out.append({"name": name, "ext": "", "group": "folder", "size": 0, "mtime": mtime,
                             "folder": join_path(s.roots.get(root, ""), parent), "path": full,
                             "root": s.roots.get(root, ""), "rel": parent})
         return out
@@ -689,9 +1089,8 @@ class CatalogIndex:
         loc = self.locate_dir(folder, s) if s is not None else None
         if s is None or loc is None:
             return None
-        a, b = s.dirs.subtree(loc[0]) if recursive else (loc[0], loc[0] + 1)
         f = s.files
-        m = self._group_mask(s, groups, custom_exts) & (f.dir_ix >= a) & (f.dir_ix < b)
+        m = self._group_mask(s, groups, custom_exts) & (s.dirs.subtree(loc[0])[f.dir_ix] if recursive else f.dir_ix == loc[0])
         idx = np.flatnonzero(m)
         ex = os.path.normcase(exclude) if exclude else ""
         out = []
@@ -742,17 +1141,14 @@ class CatalogIndex:
         loc = self.locate_dir(root)
         if loc is None:
             return 0
-        top = self._query("SELECT id FROM dirs WHERE root=? AND rel=?", (loc[1], loc[2]))
-        if not top:
-            return 0
         q = ",".join("?" * len(exts))
         return int(self._query(
-            "WITH RECURSIVE s(id) AS (SELECT ? UNION ALL SELECT d.id FROM dirs d JOIN s ON d.parent=s.id), "
-            f"n(id) AS (SELECT id FROM files WHERE id>? "
+            f"WITH n(id) AS (SELECT id FROM files WHERE id>? "
             f"UNION SELECT ref FROM log WHERE seq>? AND kind={LOG_FILE} "
             f"UNION SELECT f.id FROM log l JOIN files f ON f.dir=l.ref WHERE l.seq>? AND l.kind={LOG_DIR}) "
-            f"SELECT count(*) FROM n JOIN files f ON f.id=n.id WHERE f.ext IN ({q}) AND f.dir IN s",
-            [top[0][0], fid, seq, seq, *exts])[0][0])
+            f"SELECT count(*) FROM n JOIN files f ON f.id=n.id JOIN dirs d ON d.id=f.dir WHERE f.ext IN ({q}) "
+            "AND d.root=? AND (?='' OR d.rel=? OR substr(d.rel,1,?)=?)",
+            [fid, seq, seq, *exts, loc[1], loc[2], loc[2], len(loc[2]) + 1, loc[2] + "\\"])[0][0])
 
     def has_file(self, path: str) -> Optional[bool]:
         """Tệp có trong danh mục không; None nếu thư mục chứa nó chưa có trong danh mục."""

@@ -7,7 +7,7 @@
 **Tìm ảnh bằng ngữ nghĩa, vật thể và tiếng Việt — ngay trên máy, NAS SMB, Google Drive và OneDrive.**  
 *Desktop App hiện đại · Chạy hoàn toàn với tài khoản Windows thường (Zero-Admin) · Nhanh, riêng tư, bền bỉ.*
 
-[![Version](https://img.shields.io/badge/version-3.1.0-f59e0b?style=for-the-badge)](imagefinder/__init__.py)
+[![Version](https://img.shields.io/badge/version-4.0.0-f59e0b?style=for-the-badge)](imagefinder/__init__.py)
 [![Platform](https://img.shields.io/badge/Windows-10%20%2F%2011%20(User--mode)-0284c7?style=for-the-badge&logo=windows)](installer/ImageFinder.iss)
 [![Python](https://img.shields.io/badge/Python-3.11%2B-10b981?style=for-the-badge&logo=python&logoColor=white)](requirements.txt)
 [![AI](https://img.shields.io/badge/CLIP%20%C2%B7%20SigLIP%202%20%C2%B7%20YOLOv8%20%C2%B7%20FAISS-8b5cf6?style=for-the-badge)](imagefinder/models.py)
@@ -23,7 +23,7 @@
 
 > *"Đừng nhớ tên file nữa — hãy tìm mẫu ghế gỗ, đèn thả trần, mặt tiền kiến trúc, hay một chi tiết nhỏ nằm góc ảnh trong hàng chục nghìn tấm hình chỉ trong vài mili-giây."*
 
-**Yet Another Image Finder (v3.1.0)** kết hợp sức mạnh tìm kiếm ảnh ngữ nghĩa & vật thể với một **Desktop App Studio thống nhất** (FastAPI + WebView2 / Edge App Mode + System Tray), hỗ trợ **tìm kiếm tiếng Việt** (SigLIP 2 / XLM-RoBERTa), **khoanh vùng vật thể trực tiếp trên ảnh mẫu**, **cache thumbnail trên đĩa**, và **kết nối trực tiếp Google Drive API + OneDrive (Microsoft Graph)** không cần cài client đồng bộ.
+**Yet Another Image Finder (v4.0.0)** kết hợp sức mạnh tìm kiếm ảnh ngữ nghĩa & vật thể với một **Desktop App Studio thống nhất** (FastAPI + WebView2 / Edge App Mode + System Tray), hỗ trợ **tìm kiếm tiếng Việt** (SigLIP 2 / XLM-RoBERTa), **khoanh vùng vật thể trực tiếp trên ảnh mẫu**, **cache thumbnail trên đĩa**, và **kết nối trực tiếp Google Drive API + OneDrive (Microsoft Graph)** không cần cài client đồng bộ.
 
 ---
 
@@ -76,10 +76,12 @@
 
 Tab **Tìm tệp** tìm mọi tệp liên quan theo tên tệp và tên thư mục, trên ổ máy lẫn NAS, ra kết quả trong lúc gõ. Bấm một ảnh ở tab **Tìm ảnh** thì cột phải hiện luôn các tệp cùng thư mục: bản vẽ, mô hình 3D, báo giá.
 
-- **Loại tệp bật sẵn:** PDF, Office, AutoCAD / Revit / Navisworks / IFC, 3D (3ds Max, SketchUp, Rhino, Blender, FBX, STEP, SolidWorks, Inventor...), ảnh và đồ hoạ (PSD, AI, SVG, EXR...). Các loại khác (CNC, tệp nén, video...) chỉ được quét khi bạn bật.
-- **Không cần dấu, thứ tự từ tuỳ ý:** `phong khach 1234`. Cú pháp: `"đúng cụm"`, `*.dwg`, `a|b`, `!loại trừ`, `ext:max;skp`, `size:>10mb`, `dm:thisweek`, `path:khách`, `folder:sofa`.
-- **Tự cập nhật:** theo dõi thư mục bằng thông báo của Windows, quét đối soát khi mở app, khi có mạng lại và mỗi 6 giờ. Mất mạng thì giữ danh sách cũ.
-- **Nhẹ và riêng tư:** chỉ đọc tên, kích thước, ngày sửa; không mở nội dung, không ghi gì lên NAS. Danh sách nằm ở `<thư mục dữ liệu>\catalog` trên máy bạn, xoá đi lúc nào cũng được.
+- **Loại tệp bật sẵn:** PDF, Office, AutoCAD / Revit / Navisworks / IFC, 3D (3ds Max, SketchUp, Rhino, Blender, FBX, STEP, SolidWorks, Inventor...), ảnh và đồ hoạ (PSD, AI, SVG, EXR...). Các loại khác (CNC, tệp nén, video, mã nguồn & văn bản...) chỉ được quét khi bạn bật.
+- **Không cần dấu, thứ tự từ tuỳ ý:** `phong khach 1234`. Cú pháp: `"đúng cụm"`, `*.dwg`, `a|b`, `!loại trừ`, `ext:max;skp`, `size:>10mb`, `dm:thisweek`, `path:khách`, `folder:sofa`, `file:sofa`. Thư mục có tên khớp nằm chung kết quả với tệp.
+- **Thao tác ngay trên kết quả:** kéo thả tệp sang Teams, email, Explorer (luôn là chép, không dời tệp gốc), chuột phải, chọn nhiều bằng Ctrl / Shift, chép và cắt tệp (Ctrl+C, Ctrl+X), đổi tên (F2), xoá vào Thùng rác (Delete). Ổ mạng không có Thùng rác nên app hỏi riêng trước khi xoá hẳn.
+- **Dùng cho cả ổ đĩa:** thêm `C:\`, `D:\` để tìm trên toàn máy, không cần quyền Admin. *Thư mục bỏ qua* (sửa được) loại sẵn `node_modules`, `.git`, `AppData\Local`... Cả ổ đĩa mặc định chỉ dùng để tìm tệp, không đưa vào index ảnh.
+- **Tự cập nhật:** theo dõi thư mục bằng thông báo của Windows, quét đối soát khi mở app, khi có mạng lại và mỗi 6 giờ. Ổ NTFS trong máy dùng nhật ký của ổ để chỉ đọc lại phần đã đổi lúc app tắt. Mất mạng thì giữ danh sách cũ.
+- **Nhẹ và riêng tư:** chỉ đọc tên, kích thước, ngày sửa; không mở nội dung, không tự ghi gì lên NAS (trừ khi chính bạn đổi tên / xoá tệp). Danh sách nằm ở `<thư mục dữ liệu>\catalog` trên máy bạn, xoá đi lúc nào cũng được.
 - **Chọn theo nguồn:** ở *Thư viện & Nguồn*, mỗi nguồn dùng cho **Ảnh** (index AI), **Tệp** (tìm tên), hoặc cả hai.
 
 ---

@@ -309,10 +309,10 @@ def test_unreadable_folder_keeps_old_entries(cat, monkeypatch):
     before = snapshot(s)
     real = list_dir
 
-    def fail(path, cls):
+    def fail(path, *cls):
         if path.endswith("Khuôn 07") or path.endswith("Sofa"):
             raise PermissionError(13, "từ chối")
-        return real(path, cls)
+        return real(path, *cls)
 
     monkeypatch.setattr(scanmod, "list_dir", fail)
     st = scan(s, tree)
@@ -560,6 +560,7 @@ def test_live_updates(live):
 def test_live_overflow_triggers_full_scan(live):
     svc, s, tree, _state = live
     r = next(iter(svc.roots.values()))
+    r.mark = None  # không có mốc nhật ký dùng được
     s.con.execute("DELETE FROM dirs WHERE name='Sofa'")  # giả như đã sót sự kiện
     svc._on_lost(r)
     assert wait_for(lambda: snapshot(s) == disk(tree) or not r.need_full)
@@ -591,11 +592,11 @@ def held_scan(svc, monkeypatch):
     gate, inside = threading.Event(), threading.Event()
     real = scanmod.list_dir
 
-    def slow(path, cls):
+    def slow(path, *cls):
         if "\\Khách" in path:
             inside.set()
             gate.wait(10)
-        return real(path, cls)
+        return real(path, *cls)
 
     monkeypatch.setattr(scanmod, "list_dir", slow)
     svc.command({"cmd": "rescan"})
@@ -661,11 +662,11 @@ def test_live_transient_error_is_retried(live, monkeypatch, full):
     monkeypatch.setattr(service, "RETRY_FIRST", 1.0)
     real, left = scanmod.list_dir, [2]
 
-    def flaky(path, cls):
+    def flaky(path, *cls):
         if path.endswith("Sofa") and left[0]:
             left[0] -= 1
             raise OSError(22, "hết giờ", None, 121)
-        return real(path, cls)
+        return real(path, *cls)
 
     monkeypatch.setattr(scanmod, "list_dir", flaky)
     touch(tree / "Khách B" / "Sofa" / "them.pdf")
@@ -746,7 +747,7 @@ def test_live_other_root_served_during_big_scan(live, tmp_path, monkeypatch):
     for i in range(400):
         (big / f"d{i}").mkdir(parents=True)
     real = scanmod.list_dir
-    monkeypatch.setattr(scanmod, "list_dir", lambda p, c: (time.sleep(0.15 if "\\lon" in p else 0), real(p, c))[1])
+    monkeypatch.setattr(scanmod, "list_dir", lambda p, *a: (time.sleep(0.15 if "\\lon" in p else 0), real(p, *a))[1])
     svc.command({"cmd": "config", "roots": [str(tree), str(big)], "groups": list(DEFAULT_GROUPS), "workers": 4})
     assert wait_for(lambda: any(r.scanning for r in svc.roots.values()))
     touch(tree / "trong luc quet.pdf")
@@ -821,7 +822,7 @@ def test_live_rename_keeps_results_and_serves_others(live, tmp_path, monkeypatch
     assert wait_for(lambda: len(svc.roots) == 2 and not any(r.need_full or r.scanning or r.dirty for r in svc.roots.values()))
     assert settled(svc, s, tree)
     real = scanmod.list_dir
-    monkeypatch.setattr(scanmod, "list_dir", lambda p, c: (time.sleep(0.25 if "lớn mới" in p else 0), real(p, c))[1])
+    monkeypatch.setattr(scanmod, "list_dir", lambda p, *a: (time.sleep(0.25 if "lớn mới" in p else 0), real(p, *a))[1])
     (tree / "lon").rename(tree / "lớn mới")
 
     def moved():
@@ -840,7 +841,7 @@ def test_live_new_tree_listed_once(live, monkeypatch):
     """M3: chép cả cây vào nguồn: mỗi thư mục chỉ được liệt kê vài lần, không nhân theo độ sâu."""
     svc, s, tree, _state = live
     real, n = scanmod.list_dir, [0]
-    monkeypatch.setattr(scanmod, "list_dir", lambda p, c: (n.__setitem__(0, n[0] + 1), real(p, c))[1])
+    monkeypatch.setattr(scanmod, "list_dir", lambda p, *a: (n.__setitem__(0, n[0] + 1), real(p, *a))[1])
     total = 0
     for a in range(4):
         for b in range(4):

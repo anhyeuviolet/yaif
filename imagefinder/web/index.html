@@ -16,7 +16,7 @@
         <img src="/assets/icon.png" alt="Logo" class="brand-logo" onerror="this.style.display='none'" />
         <div class="brand-text">
           <div class="brand-name">Yet Another Image Finder</div>
-          <div class="brand-ver" id="brand-ver">v3.1.0</div>
+          <div class="brand-ver" id="brand-ver">v4.0.0</div>
         </div>
       </div>
 
@@ -325,6 +325,16 @@
             </div>
           </div>
 
+          <details class="card ex-card">
+            <summary><h3>Thư mục bỏ qua khi tìm tệp</h3></summary>
+            <p class="muted small">Mỗi dòng một thư mục: tên (<code>node_modules</code>), đường dẫn (<code>D:\Sao lưu\Cũ</code>), dùng được <code>*</code> <code>?</code> và <code>%LOCALAPPDATA%</code>. Áp dụng cho việc tìm tệp theo tên, không đụng tới index ảnh và tệp trên đĩa.</p>
+            <textarea class="input ex-rules" id="ex-rules" rows="9" spellcheck="false" aria-label="Thư mục bỏ qua"></textarea>
+            <div class="btn-row">
+              <button class="btn-primary btn-sm" id="btn-ex-save" disabled>Lưu</button>
+              <button class="btn-ghost btn-sm" id="btn-ex-default">Về mặc định</button>
+            </div>
+          </details>
+
           <div class="card">
             <h3>2. Tuỳ chọn tạo index</h3>
             <div class="form-grid">
@@ -569,7 +579,7 @@
               <button class="btn-secondary btn-sm" id="btn-check-update">🔄 Kiểm tra cập nhật</button>
             </div>
             <div class="startup-list">
-              <div class="muted" id="update-settings-status">Phiên bản hiện tại: v3.1.0</div>
+              <div class="muted" id="update-settings-status">Phiên bản hiện tại: v4.0.0</div>
               <label class="checkbox">
                 <input type="checkbox" id="set-auto-update" />
                 <span>Tự động kiểm tra bản phát hành mới từ GitHub (mỗi ngày 1 lần)</span>

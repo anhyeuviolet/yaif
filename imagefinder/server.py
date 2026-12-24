@@ -19,7 +19,7 @@ from pathlib import Path
 from typing import Callable, Deque, Dict, List, Optional, Tuple
 
 from fastapi import FastAPI, File, Form, HTTPException, Query, UploadFile
-from fastapi.responses import FileResponse, HTMLResponse, Response, StreamingResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from PIL import Image
 
@@ -29,7 +29,8 @@ from .catalog.manager import CatalogManager
 from .catalog.query import QueryError
 from .cloud import CloudError, CloudURI, is_cloud, registry, root_uri
 from .config import DEFAULTS, Config
-from .imaging import long_path
+from .fileops import is_odd
+from .imaging import long_path, short_path
 from .launcher import nested_cloud_root, root_display, same_root
 from .models import MODEL_PRESETS, YOLO_PRESETS
 from .search_app import GLOBAL_MODE, Hit, SearchEngine, open_cloud, open_file, open_in_explorer
@@ -559,6 +560,28 @@ def _pick_file_tk(title: str = "Chọn file", filetypes=(("JSON", "*.json"), ("A
         root.destroy()
 
 
+class _LocalOnly:
+    """API chỉ dành cho giao diện của chính app: chặn trang web lạ đang mở trong trình duyệt gọi sang."""
+
+    HOSTS = {"127.0.0.1", "localhost", "[::1]", "testserver"}
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] == "http" and scope["path"].startswith("/api/"):
+            h = {k.decode("latin-1").lower(): v.decode("latin-1") for k, v in scope["headers"]}
+            host = h.get("host", "")
+            name = host[:host.index("]") + 1] if host.startswith("[") and "]" in host else host.split(":")[0]
+            origin = h.get("origin", "")
+            foreign = origin and origin.split("://", 1)[-1].lower() != host.lower()
+            # Cả GET cũng chặn: <img src="…/api/thumb?path=\\\\máy-lạ\\…"> đủ để app tự kết nối tới máy đó.
+            if name.lower() not in self.HOSTS or foreign or h.get("sec-fetch-site", "none") not in ("same-origin", "none"):
+                await JSONResponse({"detail": "Yêu cầu không đến từ app."}, status_code=403)(scope, receive, send)
+                return
+        await self.app(scope, receive, send)
+
+
 def create_app(cfg: Optional[Config] = None, index_dir: Optional[Path] = None,
                engine: Optional[SearchEngine] = None, window_controller=None,
                standalone: bool = False, on_notify: Optional[Callable[[str], None]] = None) -> FastAPI:
@@ -567,6 +590,8 @@ def create_app(cfg: Optional[Config] = None, index_dir: Optional[Path] = None,
                      on_notify=on_notify)
     app = FastAPI(title=APP_DISPLAY_NAME, version=__version__)
     app.state.app_state = state
+
+    app.add_middleware(_LocalOnly)
 
     class _NoCacheStaticFiles(StaticFiles):
         async def get_response(self, path: str, scope):
@@ -777,6 +802,12 @@ def create_app(cfg: Optional[Config] = None, index_dir: Optional[Path] = None,
 
     @app.post("/api/action/open-folder")
     def act_open_folder(body: dict):
+        path = str(body.get("path") or "")
+        if not is_cloud(path) and is_odd(os.path.normpath(path)):
+            raise HTTPException(400, "Tên kết thúc bằng dấu chấm hoặc khoảng trắng nên Windows dễ mở nhầm thư mục khác. Hãy đổi tên trước.")
+        if body.get("enter") and os.name == "nt" and not is_cloud(path) and os.path.isdir(long_path(path)):
+            os.startfile(short_path(os.path.normpath(path)).rstrip("\\") + "\\")  # type: ignore[attr-defined]
+            return {"message": f"Đã mở thư mục {os.path.basename(os.path.normpath(path)) or path}."}
         return {"message": open_in_explorer(body.get("path", ""), state.engine.cloud_links)}
 
     @app.post("/api/action/open-cloud")
@@ -877,7 +908,9 @@ def create_app(cfg: Optional[Config] = None, index_dir: Optional[Path] = None,
                 if new_prefix and _index_mentions_drive(Path(state.cfg.index_directory), letter):
                     remap_suggested = {"from": letter + "\\", "to": new_prefix}
                 d = unc
-            state.cfg.add_root(d, bool(body.get("images", True)), bool(body.get("files", True)))
+            # Cả một ổ đĩa có hàng trăm nghìn ảnh rác: mặc định chỉ tìm tệp, muốn phân tích ảnh thì tự bật.
+            whole = bool(re.fullmatch(r"[A-Za-z]:\\?", d))
+            state.cfg.add_root(d, bool(body.get("images", not whole)), bool(body.get("files", True)))
         state.cfg.add_recent_scan_path(d)
         state.cfg.save()
         state.roots_changed()
@@ -922,9 +955,9 @@ def create_app(cfg: Optional[Config] = None, index_dir: Optional[Path] = None,
     @app.get("/api/files/search")
     async def files_search(q: str = Query("", max_length=500), sort: str = Query("mtime"), desc: bool = Query(True),
                            limit: int = Query(200, ge=1, le=1000), offset: int = Query(0, ge=0),
-                           scope: str = Query("")):
+                           scope: str = Query(""), mixed: bool = Query(False)):
         try:
-            return await _in_thread(lambda: state.catalog.search(q, sort, desc, limit, offset, scope))
+            return await _in_thread(lambda: state.catalog.search(q, sort, desc, limit, offset, scope, mixed))
         except QueryError as e:
             raise HTTPException(400, str(e))
 
@@ -947,6 +980,69 @@ def create_app(cfg: Optional[Config] = None, index_dir: Optional[Path] = None,
         c.save()
         state.roots_changed()
         return state.catalog.payload()
+
+    @app.post("/api/files/excludes")
+    def files_excludes(body: dict):
+        """Danh sách thư mục bỏ qua. ``rules`` là None thì về mặc định; ``add`` để thêm vào danh sách đang có."""
+        from .catalog.exclude import DEFAULT_EXCLUDES
+
+        c = state.cfg
+        if isinstance(body.get("add"), list):
+            c.catalog_excludes = [*c.catalog_excludes, *(str(r) for r in body["add"])]
+        elif isinstance(body.get("rules"), list):
+            c.catalog_excludes = [str(r) for r in body["rules"]]
+        elif "rules" in body:
+            c.catalog_excludes = list(DEFAULT_EXCLUDES)
+        c.save()
+        state.roots_changed()
+        return state.catalog.payload()
+
+    @app.post("/api/action/files")
+    async def act_files(body: dict):
+        """Kéo thả, chép, cắt, đổi tên, xoá, thuộc tính, mở bằng: chỉ khi người dùng tự làm."""
+        from . import fileops as ops
+
+        def run() -> dict:
+            op, ps = body.get("op"), ops.clean_paths(body.get("paths"))
+            sure = body.get("permanent")
+            sure = [os.path.normpath(str(p)) for p in sure] if isinstance(sure, list) else []
+            refuse = state.catalog.op_refusal(ps)
+            if refuse:
+                raise HTTPException(403, refuse)
+            if op in ("copy", "cut"):
+                return {"message": ops.copy_files(ps, op == "cut")}
+            if op == "drag":
+                ops.refuse_odd(ps)
+                drag = getattr(state.window_controller, "drag_files", None)
+                if drag is None or not drag(ps):
+                    raise ops.OpError("Chỉ kéo thả được trong cửa sổ của app. Hãy dùng Chép (Ctrl+C) rồi dán.")
+                return {"message": ""}
+            if op == "delete_check":
+                return {"permanent": ops.without_bin(ps)}
+            if op == "delete":
+                try:
+                    return {"message": ops.delete(ps, sure)}
+                finally:
+                    state.catalog.touched(ps)
+            if len(ps) != 1:
+                raise ops.OpError("Việc này chỉ làm được với một mục.")
+            if op == "rename":
+                new = ops.rename(ps[0], str(body.get("name") or ""))
+                state.catalog.touched([ps[0], new])
+                return {"message": "Đã đổi tên.", "path": new}
+            if op == "properties":
+                return {"message": ops.properties(ps[0])}
+            if op == "open_with":
+                refuse = state.catalog.open_refusal(ps[0])
+                if refuse:
+                    raise HTTPException(403, refuse)
+                return {"message": ops.open_with(ps[0])}
+            raise HTTPException(400, "Không có việc này.")
+
+        try:
+            return await _in_thread(run)
+        except ops.OpError as e:
+            raise HTTPException(400, str(e))
 
     @app.post("/api/files/enable")
     def files_enable(body: dict):
@@ -991,6 +1087,14 @@ def create_app(cfg: Optional[Config] = None, index_dir: Optional[Path] = None,
             pic = Path.home() / "Pictures"
             if pic.is_dir():
                 add_cand("Pictures", str(pic), "local")
+            if os.name == "nt":
+                import ctypes
+
+                bits = ctypes.windll.kernel32.GetLogicalDrives()
+                for i in range(26):
+                    d = f"{chr(65 + i)}:\\"
+                    if bits >> i & 1 and ctypes.windll.kernel32.GetDriveTypeW(d) == 3:
+                        add_cand(f"Cả ổ {d[:2]} (tìm tệp)", d, "drive")
             for lbl, p in detect_cloud_folders():
                 add_cand(lbl, p, "cloud_local")
             for letter, remote in netdrive.mapped_drives():

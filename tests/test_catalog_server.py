@@ -209,14 +209,14 @@ def test_worker_process_end_to_end(src):
         assert wait_for(lambda: total("") == 5), bus.lines
         assert wait_for(lambda: m.payload()["roots"] and m.payload()["roots"][0]["state"] == "watching")
         g = {x["id"]: x["count"] for x in m.payload()["groups"]}
-        assert g["cad"] == 1 and g["3d"] == 2 and g["other"] == 2  # 2 tệp nhóm tắt: chỉ đếm, không lưu tên
+        assert g["cad"] == 1 and g["3d"] == 2 and g["other"] == 1 and g["code"] == 1  # 2 tệp nhóm tắt: chỉ đếm, không lưu tên
         jpg = str(src / "Nhà A" / "phối cảnh.jpg")
         assert m.known_file(jpg) and not m.known_file(jpg + "x")
         touch(src / "Nhà C" / "sảnh.rvt")
         os.remove(jpg)
         assert wait_for(lambda: total("sanh") == 1 and total("phoi canh") == 0)
         assert not m.known_file(jpg)
-        cfg.catalog_groups = [*DEFAULT_GROUPS, "other"]
+        cfg.catalog_groups = [*DEFAULT_GROUPS, "code"]
         m.sync()
         assert wait_for(lambda: total("ghi chu") == 1)
         proc = m._proc

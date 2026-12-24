@@ -41,5 +41,7 @@ packaging/cloud_clients.json
 /RE/
 # Danh mục tệp khi chạy từ mã nguồn (chứa tên thư mục thật)
 /catalog/
+# Kết quả kiểm card đồ hoạ của máy này
+/gpu.json
 # Kế hoạch và ghi chú nội bộ, chỉ để trên máy
 /PLAN_V4.md

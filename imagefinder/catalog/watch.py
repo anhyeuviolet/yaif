@@ -15,6 +15,7 @@ from typing import Callable, List, Tuple
 
 ADDED, REMOVED, MODIFIED, RENAMED_OLD, RENAMED_NEW = 1, 2, 3, 4, 5
 BUFFER = 64 * 1024  # qua mạng, lớn hơn 64 KB sẽ bị từ chối
+BUFFER_LOCAL = 1024 * 1024  # theo dõi cả ổ C thì 64 KB hay bị tràn
 RETRY_SECONDS = 30.0
 RETRY_MAX = 1800.0
 # Máy chủ không hỗ trợ báo thay đổi: INVALID_FUNCTION, NOT_SUPPORTED, INVALID_PARAMETER, CALL_NOT_IMPLEMENTED
@@ -47,6 +48,12 @@ def watchable(path: str) -> bool:
     import ctypes
 
     return ctypes.windll.kernel32.GetDriveTypeW(path[:2] + "\\") in (3, 4, 6)  # cố định, mạng, RAM
+
+
+def is_remote(path: str) -> bool:
+    import ctypes
+
+    return ctypes.windll.kernel32.GetDriveTypeW(path[:2] + "\\") == 4
 
 
 class Watcher(threading.Thread):
@@ -141,7 +148,8 @@ class Watcher(threading.Thread):
             self._halt.wait(delay)
 
     def _loop(self, w, h, missed: bool) -> None:
-        with w.DirectoryChanges(h, BUFFER, self._stop_handle) as dc:
+        size = BUFFER if self.path.startswith("\\\\") or is_remote(self.path) else BUFFER_LOCAL
+        with w.DirectoryChanges(h, size, self._stop_handle) as dc:
             dc.begin()  # lỗi "không hỗ trợ" hiện ra ở đây, trước khi báo là đang theo dõi
             self.on_state("watching")
             if missed:

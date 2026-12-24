@@ -89,6 +89,7 @@ DEFAULTS: Dict[str, Dict[str, str]] = {
         "custom_exts": "",
         "file_only_roots": "",  # chỉ tìm tệp, không index ảnh
         "image_only_roots": "",  # chỉ index ảnh, không đưa vào danh mục tệp
+        "excludes": "",  # thư mục bỏ qua, cách nhau bằng |; rỗng = danh sách mặc định (catalog/exclude.py); "-" = không bỏ gì
         "workers": "16",
         "reconcile_hours": "6",
     },
@@ -447,6 +448,20 @@ class Config:
         from .catalog.filetypes import clean_exts
 
         self.set_catalog("custom_exts", "|".join(clean_exts(v)))
+
+    @property
+    def catalog_excludes(self) -> List[str]:
+        from .catalog.exclude import DEFAULT_EXCLUDES, clean_rules
+
+        raw = self._get("CATALOG", "excludes").strip()
+        return list(DEFAULT_EXCLUDES) if not raw else [] if raw == "-" else clean_rules(raw.split("|"))
+
+    @catalog_excludes.setter
+    def catalog_excludes(self, v: List[str]) -> None:
+        from .catalog.exclude import DEFAULT_EXCLUDES, clean_rules
+
+        rules = clean_rules(v)
+        self.set_catalog("excludes", "" if rules == list(DEFAULT_EXCLUDES) else ("|".join(rules) or "-"))
 
     @property
     def catalog_workers(self) -> int:

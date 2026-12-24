@@ -6,7 +6,7 @@
   a|b   !2025       hoặc (ưu tiên hơn "và"), loại trừ
   ext:step;stp  size:>10mb  size:1mb..5mb  dm:thisweek  dm:2026-12  dm:>01/12/2026
   path:khach        chỉ khớp đường dẫn thư mục
-  folder:khuon      chỉ tìm thư mục
+  folder:khuon      chỉ tìm thư mục;  file:khuon  chỉ tìm tệp
 """
 
 from __future__ import annotations
@@ -44,6 +44,11 @@ class Parsed:
     clauses: List[List[Term]]  # VÀ giữa các dòng, HOẶC trong một dòng
     folders: bool = False  # tìm thư mục thay cho tệp
     words: List[str] = field(default_factory=list)  # từ để tô đậm
+    files: bool = False  # chỉ tìm tệp
+
+    def names_something(self) -> bool:
+        """Câu có nói tới tên, chứ không chỉ lọc theo ngày hay kích thước."""
+        return any(t.kind in ("word", "glob", "path", "full") and not t.neg for alts in self.clauses for t in alts)
 
 
 MAX_TERMS = 24
@@ -133,8 +138,8 @@ def _func(name: str, val: str, folders: bool) -> Term:
     if name == "path":
         return Term("path", fold(val).replace("/", "\\"))
     if name not in ("ext", "size", "dm", "datemodified"):
-        raise QueryError(f"Chưa hỗ trợ “{name}:”. Dùng được: ext:, size:, dm:, path:, folder:")
-    if folders:
+        raise QueryError(f"Chưa hỗ trợ “{name}:”. Dùng được: ext:, size:, dm:, path:, folder:, file:")
+    if folders and name in ("ext", "size"):
         raise QueryError(f"“{name}:” không dùng chung với folder: được.")
     if name == "ext":
         exts = clean_exts([val])
@@ -178,6 +183,9 @@ def parse(q: str) -> Parsed:
     if len(toks) > MAX_TERMS * 2:
         raise QueryError("Câu tìm quá dài.")
     folders = any(t.lower().lstrip("!").startswith("folder:") for t in toks)
+    files = any(t.lower().startswith("file:") for t in toks)
+    if folders and files:
+        raise QueryError("“file:” và “folder:” không dùng chung được.")
     words: List[str] = []
 
     def atom(tok: str) -> Term:
@@ -188,7 +196,7 @@ def parse(q: str) -> Parsed:
         if not tok:
             raise QueryError("Sau dấu ! cần có từ để loại trừ.")
         m = None if tok.startswith('"') else _FUNC.match(tok)
-        if m and m.group(1).lower() == "folder":
+        if m and m.group(1).lower() in ("folder", "file"):
             tok, m = m.group(2) or "*", None
         if m:
             t = _func(m.group(1), m.group(2), folders)
@@ -228,4 +236,4 @@ def parse(q: str) -> Parsed:
         clauses.append(alts)
     if sum(map(len, clauses)) > MAX_TERMS:
         raise QueryError("Câu tìm có quá nhiều từ.")
-    return Parsed(clauses, folders, words)
+    return Parsed(clauses, folders, words, files)

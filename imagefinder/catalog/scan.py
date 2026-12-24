@@ -14,9 +14,10 @@ import time
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
-from typing import Callable, List, Optional, Set, Tuple
+from typing import Callable, Dict, List, Optional, Set, Tuple
 
 from ..netdrive import is_network_error
+from .exclude import Excluder
 from .filetypes import OTHER, Classifier, ext_of
 from .store import FileMap, Store
 
@@ -47,12 +48,16 @@ def is_gone(e: OSError) -> bool:
 
 @dataclass
 class Listing:
-    subdirs: List[str] = field(default_factory=list)
+    subdirs: Dict[str, int] = field(default_factory=dict)  # tên -> ngày sửa
     files: FileMap = field(default_factory=dict)
     skipped: Counter = field(default_factory=Counter)  # nhóm đang tắt -> số tệp
+    excluded: int = 0  # số thư mục con nằm trong danh sách bỏ qua
+
+    def empty(self) -> bool:
+        return not (self.subdirs or self.files or self.skipped or self.excluded)
 
 
-def list_dir(path: str, cls: Classifier) -> Listing:
+def list_dir(path: str, cls: Classifier, ex: Optional[Excluder] = None) -> Listing:
     """Ném ``OSError`` nếu không đọc được trọn vẹn."""
     out = Listing()
     with os.scandir(raw_path(path)) as it:
@@ -66,9 +71,15 @@ def list_dir(path: str, cls: Classifier) -> Listing:
             st = e.stat(follow_symlinks=False)  # Windows: có sẵn từ kết quả liệt kê, không tốn I/O
             attrs = getattr(st, "st_file_attributes", 0)
             if e.is_dir(follow_symlinks=False) or attrs & 0x10:
+                if name.lower() in ("$recycle.bin", "system volume information") and not path.startswith("\\\\"):
+                    out.excluded += 1  # có hai thư mục này tức là ổ đã gắn, chỉ là không còn tệp nào
+                    continue
                 if name.lower() in SKIP_DIRS or getattr(st, "st_reparse_tag", 0) in _LINK_TAGS:
                     continue
-                out.subdirs.append(name)
+                if ex and ex.hit(path, name):
+                    out.excluded += 1
+                    continue
+                out.subdirs[name] = int(st.st_mtime)
                 continue
             if statmod.S_ISLNK(st.st_mode) or name.startswith("~$"):
                 continue
@@ -94,9 +105,10 @@ class ScanStats:
 
 
 class Scanner:
-    def __init__(self, store: Store, cls: Classifier, workers: int = 16):
+    def __init__(self, store: Store, cls: Classifier, workers: int = 16, ex: Optional[Excluder] = None):
         self.store = store
         self.cls = cls
+        self.ex = ex
         self.workers = max(1, min(64, int(workers)))
 
     def scan_tree(self, root_path: str, dir_id: int, rel: str = "", stop: Optional[threading.Event] = None,
@@ -114,7 +126,7 @@ class Scanner:
                 done.put((did, r, new, None, None))
                 return
             try:
-                done.put((did, r, new, list_dir(base + r, self.cls), None))
+                done.put((did, r, new, list_dir(base + r, self.cls, self.ex), None))
             except OSError as e:
                 done.put((did, r, new, None, e))
             except Exception as e:  # không để một thư mục lạ làm treo cả lượt quét
@@ -141,8 +153,7 @@ class Scanner:
                     continue
                 if lst is None:
                     continue
-                if is_root and did == dir_id and not accept_empty and not lst.subdirs and not lst.files and not lst.skipped \
-                        and not self.store.is_empty(dir_id):
+                if is_root and did == dir_id and not accept_empty and lst.empty() and not self.store.is_empty(dir_id):
                     # Gốc bỗng trống trơn: thường là share chưa gắn xong, không phải bị xoá hết.
                     st.offline = True
                     st.failed += 1
@@ -172,13 +183,16 @@ class Scanner:
         Trả về (kết quả, đường dẫn các thư mục con vừa quét trọn). ``complete=False``: bị ngắt giữa chừng."""
         st = ScanStats(complete=True)
         try:
-            lst = list_dir(root_path.rstrip("\\/") + "\\" + rel, self.cls)
+            path = root_path.rstrip("\\/") + "\\" + rel
+            lst = list_dir(path, self.cls, self.ex)
+            if rel:
+                self.store.touch_dir(dir_id, int(os.stat(raw_path(path)).st_mtime))
         except OSError as e:
             # Thư mục vừa mất: lượt liệt kê thư mục cha sẽ gỡ nó.
             if not is_denied(e) and not is_gone(e):
                 st.retry.append(rel)
             return st, set()
-        if not rel and not lst.subdirs and not lst.files and not lst.skipped and not self.store.is_empty(dir_id):
+        if not rel and lst.empty() and not self.store.is_empty(dir_id):
             return st, set()
         children, st.changed = self.store.apply_listing(dir_id, lst.subdirs, lst.files)
         scanned: Set[str] = set()

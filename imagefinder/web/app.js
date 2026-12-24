@@ -238,7 +238,7 @@
       const btn = document.createElement("button");
       btn.type = "button";
       btn.className = "quick-chip";
-      const icon = item.kind === "smb" ? "🌐" : (item.kind === "cloud_local" ? "☁" : "🖼");
+      const icon = item.kind === "drive" ? "💽" : item.kind === "smb" ? "🌐" : (item.kind === "cloud_local" ? "☁" : "🖼");
       btn.textContent = `➕ ${icon} ${item.label}`;
       btn.title = item.path;
       btn.addEventListener("click", async () => {
@@ -249,7 +249,7 @@
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({ path: item.path }),
           });
-          toast(`Đã thêm: ${added.path}`);
+          toast(item.kind === "drive" ? `Đã thêm ${added.path} để tìm tệp. Không phân tích ảnh cả ổ.` : `Đã thêm: ${added.path}`);
           await loadState();
         } catch (e) {
           toast(e.message, "err");

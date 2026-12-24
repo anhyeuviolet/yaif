@@ -44,6 +44,10 @@ GROUPS: Tuple[Group, ...] = (
     Group("cnc", "Gia công CNC", False, _x("nc eia tap mcam mcx mc9")),
     Group("archive", "Tệp nén", False, _x("zip rar 7z tar gz iso")),
     Group("media", "Video, âm thanh", False, _x("mp4 mov mts m2ts avi mkv wmv mp3 wav m4a")),
+    Group("code", "Mã nguồn & văn bản", False, _x(
+        "txt md markdown rst log ini cfg conf env toml yaml yml json jsonc xml html htm css scss less js mjs cjs jsx ts tsx vue "
+        "svelte py pyi ipynb lua luau c h cc cpp cxx hpp hh cs java kt kts go rs swift dart php rb pl r jl m mm scala sql "
+        "sh bash zsh ps1 psm1 bat cmd vbs ahk gd gdshader hlsl glsl shader cmake gradle diff patch lsp scr mnl tex srt")),
     Group(OTHER, "Loại khác", False, ()),
 )
 
