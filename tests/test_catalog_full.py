@@ -953,6 +953,7 @@ def test_marks_move_on_while_another_source_is_scanned(tmp_path, tree, fast_mark
 
     def slow(p, *a):
         if "\\hai" in p:
+            touch(tmp_path / f"on ao/{len(seen)}.txt")  # ổ đĩa yên tĩnh thì nhật ký đứng yên, mốc không có gì để tiến
             time.sleep(0.4)
             r = box[0].roots.get(service.root_key(str(tree)))
             seen.append(r.mark[1] if r and r.mark else 0)
