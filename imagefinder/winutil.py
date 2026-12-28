@@ -205,9 +205,13 @@ class SingleInstance:
             k32.CreateEventW.restype = wintypes.HANDLE
             k32.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
             k32.WaitForSingleObject.restype = wintypes.DWORD
+            k32.ResetEvent.argtypes = [wintypes.HANDLE]
+            k32.ResetEvent.restype = wintypes.BOOL
             ev = k32.CreateEventW(None, False, False, self.quit_event_name())
             if not ev:
                 return
+            # Chương trình gửi lệnh còn giữ sự kiện thì tín hiệu dành cho bản vừa thoát vẫn còn đó: bỏ đi.
+            k32.ResetEvent(ev)
             self._quit_event = ev
 
             def watcher():

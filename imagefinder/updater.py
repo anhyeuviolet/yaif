@@ -29,7 +29,10 @@ ALLOWED_HOSTS = (
     "objects.githubusercontent.com",
     "release-assets.githubusercontent.com",
 )
-CHECK_INTERVAL_SECONDS = 86400
+FIRST_CHECK_SECONDS = 12.0
+CHECK_INTERVAL_SECONDS = 6 * 3600
+RETRY_SECONDS = 3600  # lần trước lỗi (mất mạng, GitHub giới hạn tần suất)
+FORCE_EXIT_SECONDS = 10.0
 _INSTALLER_RE = re.compile(r"^ImageFinder-Setup-.*\.exe$", re.IGNORECASE)
 _SHA256_LINE_RE = re.compile(r"^([0-9a-fA-F]{64})\s+\*?(.+?)\s*$")
 _VERSION_RE = re.compile(r"^v?(\d+(?:\.\d+)*)(?:[-+.]?(.+))?$", re.IGNORECASE)
@@ -372,12 +375,17 @@ class UpdateManager:
                 self._state["message"] = str(e)
             return self._publish()
 
-    def check_if_due(self) -> None:
-        with self._lock:
-            last = float(self._state.get("checked_at") or 0.0)
-        if time.time() - last < CHECK_INTERVAL_SECONDS:
-            return
-        threading.Thread(target=self.check_now, daemon=True, name="update-check").start()
+    def watch(self, stop: threading.Event, enabled: Callable[[], bool]) -> None:
+        """Kiểm tra mỗi lần mở app rồi định kỳ, vì app thường nằm dưới khay nhiều ngày.
+
+        Không bỏ qua theo lần kiểm tra trước: kết quả chỉ giữ trong bộ nhớ, mở lại app là mất thông báo."""
+        wait = FIRST_CHECK_SECONDS
+        while not stop.wait(wait):
+            wait = CHECK_INTERVAL_SECONDS
+            if not enabled() or self.snapshot()["state"] in ("downloading", "ready"):
+                continue
+            if self.check_now()["state"] == "error":
+                wait = RETRY_SECONDS
 
     def start_download(self) -> dict:
         with self._lock:
@@ -448,6 +456,10 @@ class UpdateManager:
         if st != "ready" or exe is None or not exe.is_file():
             raise UpdateError("Chưa tải xong bộ cài hợp lệ.")
         launch_installer(exe)
+        # Luồng đang kẹt (vd ổ mạng treo) giữ app lại thì bộ cài không thay được tệp: quá hạn là thoát hẳn.
+        killer = threading.Timer(FORCE_EXIT_SECONDS, os._exit, args=(0,))
+        killer.daemon = True
+        killer.start()
         cb = quit_cb or self.on_quit
         if cb is not None:
             threading.Timer(0.4, cb).start()

@@ -152,6 +152,8 @@ function SetEvent(hEvent: THandle): BOOL;
   external 'SetEvent@kernel32.dll stdcall';
 function CloseHandle(hObject: THandle): BOOL;
   external 'CloseHandle@kernel32.dll stdcall';
+function GetTickCount(): DWORD;
+  external 'GetTickCount@kernel32.dll stdcall';
 
 var
   LegacyAskPage: TInputOptionWizardPage;
@@ -233,18 +235,18 @@ end;
 
 function WaitForProcessExit(ExeName: String; TimeoutMs: Integer): Boolean;
 var
-  Elapsed: Integer;
+  Start: DWORD;
 begin
-  Elapsed := 0;
+  { Đo giờ thật: mỗi lần hỏi WMI có thể mất cả giây. }
+  Start := GetTickCount();
   while IsProcessRunning(ExeName) do
   begin
-    if Elapsed >= TimeoutMs then
+    if GetTickCount() - Start >= DWORD(TimeoutMs) then
     begin
       Result := False;
       Exit;
     end;
     Sleep(200);
-    Elapsed := Elapsed + 200;
   end;
   Result := True;
 end;
@@ -408,8 +410,9 @@ begin
         Result := CustomMessage('WorkerRunningAbort');
         Exit;
       end;
+      { Không dùng /T: khi tự cập nhật, bộ cài này là tiến trình con của app nên sẽ tự tắt chính nó. }
       Log('Force closing idle {#AppExe}');
-      Exec(ExpandConstant('{sys}\taskkill.exe'), '/F /T /IM {#AppExe}', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+      Exec(ExpandConstant('{sys}\taskkill.exe'), '/F /IM {#AppExe}', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
       WaitForProcessExit('{#AppExe}', 5000);
     end;
 

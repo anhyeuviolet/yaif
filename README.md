@@ -7,7 +7,7 @@
 **Tìm ảnh bằng ngữ nghĩa, vật thể và tiếng Việt — ngay trên máy, NAS SMB, Google Drive và OneDrive.**  
 *Desktop App hiện đại · Chạy hoàn toàn với tài khoản Windows thường (Zero-Admin) · Nhanh, riêng tư, bền bỉ.*
 
-[![Version](https://img.shields.io/badge/version-4.0.0-f59e0b?style=for-the-badge)](imagefinder/__init__.py)
+[![Version](https://img.shields.io/badge/version-4.1.0-f59e0b?style=for-the-badge)](imagefinder/__init__.py)
 [![Platform](https://img.shields.io/badge/Windows-10%20%2F%2011%20(User--mode)-0284c7?style=for-the-badge&logo=windows)](installer/ImageFinder.iss)
 [![Python](https://img.shields.io/badge/Python-3.11%2B-10b981?style=for-the-badge&logo=python&logoColor=white)](requirements.txt)
 [![AI](https://img.shields.io/badge/CLIP%20%C2%B7%20SigLIP%202%20%C2%B7%20YOLOv8%20%C2%B7%20FAISS-8b5cf6?style=for-the-badge)](imagefinder/models.py)
@@ -23,7 +23,7 @@
 
 > *"Đừng nhớ tên file nữa — hãy tìm mẫu ghế gỗ, đèn thả trần, mặt tiền kiến trúc, hay một chi tiết nhỏ nằm góc ảnh trong hàng chục nghìn tấm hình chỉ trong vài mili-giây."*
 
-**Yet Another Image Finder (v4.0.0)** kết hợp sức mạnh tìm kiếm ảnh ngữ nghĩa & vật thể với một **Desktop App Studio thống nhất** (FastAPI + WebView2 / Edge App Mode + System Tray), hỗ trợ **tìm kiếm tiếng Việt** (SigLIP 2 / XLM-RoBERTa), **khoanh vùng vật thể trực tiếp trên ảnh mẫu**, **cache thumbnail trên đĩa**, và **kết nối trực tiếp Google Drive API + OneDrive (Microsoft Graph)** không cần cài client đồng bộ.
+**Yet Another Image Finder (v4.1.0)** kết hợp sức mạnh tìm kiếm ảnh ngữ nghĩa & vật thể với một **Desktop App Studio thống nhất** (FastAPI + WebView2 / Edge App Mode + System Tray), hỗ trợ **tìm kiếm tiếng Việt** (SigLIP 2 / XLM-RoBERTa), **khoanh vùng vật thể trực tiếp trên ảnh mẫu**, **cache thumbnail trên đĩa**, và **kết nối trực tiếp Google Drive API + OneDrive (Microsoft Graph)** không cần cài client đồng bộ.
 
 ---
 
@@ -223,6 +223,7 @@ imagefinder/
   indexer.py                 Quét ảnh (Local/SMB/Cloud/API) & tạo index
   cloud/                     Google Drive API & OneDrive (Microsoft Graph) dùng chung
   thumbs.py                  Cache thumbnail WebP LRU trên đĩa
+  shellicons.py              Icon loại tệp đọc từ Windows theo đuôi
   index_store.py             FAISS + JSONL atomic commit, journal & IndexLock
   doctor.py                  Kiểm tra / sửa / verify / import / remap index
   models.py                  Nạp CLIP / SigLIP 2 / XLM-R / YOLO, tối ưu prompt

@@ -305,3 +305,151 @@ def test_installer_script_has_safe_preinstall_close():
     assert "Local\\{#AppRunName}-Quit-" in iss
     assert "WorkerRunningPrompt" in iss
     assert "WorkerRunningAbort" in iss
+
+
+def test_installer_never_kills_its_own_process_tree():
+    """Tự cập nhật: bộ cài là tiến trình con của app, "taskkill /T" trên app sẽ tắt luôn bộ cài."""
+    from pathlib import Path
+
+    iss = (Path(__file__).resolve().parent.parent / "installer" / "ImageFinder.iss").read_text(encoding="utf-8")
+    prepare = iss[iss.index("function PrepareToInstall("):iss.index("procedure CurStepChanged(")]
+    kills = [ln for ln in prepare.splitlines() if "taskkill.exe" in ln and "{#AppExe}" in ln]
+    assert len(kills) == 2 and not any("/T" in ln for ln in kills)
+
+
+class _Clock:
+    """Thay cho stop event: ghi lại các khoảng chờ, dừng sau ``n`` lần."""
+
+    def __init__(self, n):
+        self.waits, self.n = [], n
+
+    def wait(self, seconds):
+        self.waits.append(seconds)
+        return len(self.waits) > self.n
+
+
+def test_watch_checks_every_start_and_keeps_checking(monkeypatch):
+    m = updater.UpdateManager()
+    m._state["checked_at"] = updater.time.time()  # vừa kiểm tra ở lần mở trước: vẫn phải kiểm tra lại
+    results = iter(["error", "available", "up_to_date"])
+    calls = []
+
+    def check():
+        calls.append(1)
+        return {"state": next(results)}
+
+    monkeypatch.setattr(m, "check_now", check)
+    clock = _Clock(3)
+    m.watch(clock, lambda: True)
+    assert len(calls) == 3
+    assert clock.waits == [updater.FIRST_CHECK_SECONDS, updater.RETRY_SECONDS,
+                           updater.CHECK_INTERVAL_SECONDS, updater.CHECK_INTERVAL_SECONDS]
+
+
+def test_watch_respects_setting_and_running_download(monkeypatch):
+    m = updater.UpdateManager()
+    monkeypatch.setattr(m, "check_now", lambda: pytest.fail("không được kiểm tra"))
+    m.watch(_Clock(2), lambda: False)
+    m._state["state"] = "ready"
+    m.watch(_Clock(2), lambda: True)
+
+
+def test_install_forces_exit_when_app_hangs(tmp_path, monkeypatch):
+    exe = tmp_path / "ImageFinder-Setup-9.9.9.exe"
+    exe.write_bytes(b"x")
+    gone = threading.Event()
+    monkeypatch.setattr(updater, "launch_installer", lambda _p: None)
+    monkeypatch.setattr(updater, "FORCE_EXIT_SECONDS", 0.05)
+    monkeypatch.setattr(updater.os, "_exit", lambda _code: gone.set())
+    m = updater.UpdateManager(on_quit=lambda: None)  # app "kẹt": lệnh thoát không có tác dụng
+    m._downloaded_path, m._state["state"] = exe, "ready"
+    m.install_and_quit()
+    assert gone.wait(2)
+
+
+def test_fallback_browser_window_is_not_a_web_page(tmp_path, monkeypatch):
+    from pathlib import Path
+
+    from imagefinder import desktop
+
+    monkeypatch.setenv("IMAGEFINDER_DATA_DIR", str(tmp_path))
+    paths.data_dir.cache_clear()
+    seen = []
+    monkeypatch.setattr(desktop.subprocess, "Popen", lambda args, **_kw: seen.append(args))
+    c = desktop.DesktopController(Config(tmp_path / "cfg.ini"))
+    c._edge_exe, c.url = "msedge.exe", "http://127.0.0.1:1"
+    state = tmp_path / "app_profile" / "Local State"
+    state.parent.mkdir()
+    state.write_text('{"giu": 1}', encoding="utf-8")  # hồ sơ có từ trước: thêm mốc, không mất mục khác
+    c._launch_edge_window()
+    paths.data_dir.cache_clear()
+    assert '"giu": 1' in state.read_text(encoding="utf-8")
+    assert any(a.startswith("--disable-features=") and "Translate" in a for a in seen[0])
+    assert "os_password_last_changed" in (tmp_path / "app_profile" / "Local State").read_text(encoding="utf-8")
+    html = (Path(desktop.__file__).parent / "web" / "index.html").read_text(encoding="utf-8")
+    assert 'translate="no"' in html and '<meta name="google" content="notranslate" />' in html
+
+
+def test_new_instance_ignores_quit_signal_left_for_the_old_one(tmp_path, monkeypatch):
+    """Bên gửi lệnh thoát còn giữ sự kiện: bản mở sau không được nhận nhầm lệnh của bản trước."""
+    import ctypes
+    import os
+    from ctypes import wintypes
+
+    from imagefinder.winutil import SingleInstance
+
+    if os.name != "nt":
+        pytest.skip("Windows")
+    monkeypatch.setenv("IMAGEFINDER_DATA_DIR", str(tmp_path))
+    paths.data_dir.cache_clear()
+    k32 = ctypes.WinDLL("kernel32")
+    k32.CreateEventW.argtypes = [ctypes.c_void_p, wintypes.BOOL, wintypes.BOOL, wintypes.LPCWSTR]
+    k32.CreateEventW.restype = wintypes.HANDLE
+    k32.CloseHandle.argtypes = [wintypes.HANDLE]
+    inst = SingleInstance(name=f"ImageFinderTestLeft_{os.getpid()}")
+    left = k32.CreateEventW(None, False, True, inst.quit_event_name())  # đang bật sẵn
+    quits = threading.Event()
+    try:
+        inst.listen(lambda: None, on_quit=lambda: (quits.set() or True))
+        assert not quits.wait(0.8)
+        assert inst.signal_quit_event() and quits.wait(1.5)  # lệnh mới vẫn nhận
+    finally:
+        inst.release()
+        k32.CloseHandle(left)
+        paths.data_dir.cache_clear()
+
+
+def test_quit_before_the_window_exists_does_not_open_a_dead_window(tmp_path, monkeypatch):
+    import sys
+    from types import SimpleNamespace
+
+    from imagefinder import desktop
+
+    ctrls = []
+
+    class Ctrl(desktop.DesktopController):
+        def __init__(self, cfg):
+            super().__init__(cfg)
+            ctrls.append(self)
+
+    def create_window(*_a, **_kw):
+        ctrls[0].quit_app()  # lệnh thoát tới đúng lúc cửa sổ chưa được gán
+        return SimpleNamespace()
+
+    monkeypatch.setitem(sys.modules, "webview", SimpleNamespace(
+        create_window=create_window, start=lambda *_a, **_kw: pytest.fail("đã mở cửa sổ sau khi thoát")))
+    monkeypatch.setattr(desktop, "DesktopController", Ctrl)
+    monkeypatch.setattr(desktop, "Config", lambda: Config(tmp_path / "cfg.ini"))
+    monkeypatch.setattr(desktop, "SingleInstance", lambda: SimpleNamespace(
+        acquire=lambda: True, listen=lambda *_a, **_kw: None, release=lambda: None))
+    monkeypatch.setattr(desktop, "TrayController", lambda **_kw: SimpleNamespace(available=False, stop=lambda: None))
+    monkeypatch.setattr(desktop, "create_app", lambda **_kw: SimpleNamespace(
+        state=SimpleNamespace(app_state=SimpleNamespace(shutdown=lambda: None))))
+    server = SimpleNamespace(should_exit=False)
+    monkeypatch.setattr(desktop, "start_uvicorn_background", lambda *_a: (server, None))
+    monkeypatch.setattr(desktop, "_startup_background", lambda *_a: None)
+    for name in ("_set_windows_app_id", "_enable_dpi_awareness"):
+        monkeypatch.setattr(desktop, name, lambda: None)
+    monkeypatch.setattr(desktop, "_find_edge_or_chrome", lambda: pytest.fail("đã chuyển sang trình duyệt"))
+    assert desktop.main([]) == 0
+    assert server.should_exit

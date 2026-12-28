@@ -42,6 +42,7 @@ hiddenimports = [
     "imagefinder.catalog.usn",
     "imagefinder.catalog.exclude",
     "imagefinder.fileops",
+    "imagefinder.shellicons",
     "imagefinder.catalog._win32",
     "imagefinder.catalog.service",
     "imagefinder.catalog.manager",

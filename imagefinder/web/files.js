@@ -1,14 +1,10 @@
 /* Tab "Tìm tệp" và khối "Cùng thư mục" (dùng chung với cột chi tiết ảnh). Nạp sau app.js. */
 (() => {
-  const { api, toast, switchTab, loadState } = window.YAIF;
+  const { api, toast, switchTab, loadState, icon } = window.YAIF;
   const $ = (s) => document.querySelector(s);
   const ROW = 30;
   const PAGE = 200;
   const MAX_ROWS = 400000; // trình duyệt giới hạn chiều cao phần tử khoảng 33 triệu px
-  const COLORS = {
-    pdf: "#c0392b", office: "#1e8449", cad: "#b9770e", "3d": "#2471a3", image: "#7d3c98",
-    cnc: "#566573", code: "#2e4053", archive: "#7e5109", media: "#117864", other: "#626567", folder: "#b7950b",
-  };
   const THUMB_EXTS = new Set(["jpg", "jpeg", "png", "webp", "bmp", "gif", "tif", "tiff"]);
   const FIRST_CHIPS = 5;
 
@@ -33,8 +29,6 @@
   };
   const fold = (s) => s.toLowerCase().replace(/đ/g, "d").normalize("NFKD").replace(/[\u0300-\u036f]/g, "");
   const post = (url, body) => api(url, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body || {}) });
-  const color = (g) => COLORS[g] || COLORS.other;
-  const tag = (i) => `<span class="ftag" style="background:${color(i.group)}">${esc(i.group === "folder" ? "mục" : (i.ext || "?"))}</span>`;
 
   /** Tô đậm các từ đang tìm; so trên bản bỏ dấu, từng ký tự một để vị trí không lệch. */
   function hi(text) {
@@ -253,7 +247,7 @@
       if (!f) continue;
       const where = [base(f.root), f.rel].filter(Boolean).join("\\").split("\\").join(" › ");
       h += `<div draggable="true" class="f-item${st.sel && f.path === st.sel.path ? " sel" : ""}${st.picked.has(f.path) ? " pick" : ""}" data-i="${i}" style="top:${i * ROW}px" title="${esc(f.path)}">`
-        + `<div>${tag(f)}${hi(f.name)}</div><div class="p">${hi(where)}</div>`
+        + `<div>${icon(f)}${hi(f.name)}</div><div class="p">${hi(where)}</div>`
         + `<div class="s">${f.group === "folder" ? "" : size(f.size)}</div><div class="d">${date(f.mtime)}</div></div>`;
     }
     if (h !== drawn || !$("#frows").firstChild) $("#frows").innerHTML = drawn = h; // không đổi thì để yên, kẻo mất cú bấm hay cú kéo đang dở
@@ -393,7 +387,7 @@
       h += `<div class="sib-h">${esc(g.name)} · ${num(g.count)}</div>`;
       for (const i of g.items.slice(0, 6)) {
         rows.push(i);
-        h += `<div class="sib" draggable="true" data-k="${rows.length - 1}" title="${esc(i.path)}">${tag(i)}<span class="sib-n">${esc(i.name)}</span>`
+        h += `<div class="sib" draggable="true" data-k="${rows.length - 1}" title="${esc(i.path)}">${icon(i)}<span class="sib-n">${esc(i.name)}</span>`
           + `<button data-act="open" title="${i.blocked ? "Mở thư mục chứa tệp" : "Mở tệp"}">${i.blocked ? "📂" : "Mở"}</button></div>`;
       }
       if (g.count > 6) h += `<div class="muted small">và ${num(g.count - 6)} tệp nữa</div>`;
@@ -401,7 +395,7 @@
     if (!d.count) h += '<div class="muted small">Không có tệp nào khác thuộc các loại đang bật.</div>';
     if (here) {
       h += `<button class="near-list" title="Mở danh sách ở bảng chính: ${esc(here.path)}"><span class="nl-do">Xem danh sách trong thư mục</span>`
-        + `<span class="nl-dir"><span class="nl-ico" aria-hidden="true">📁</span><b>${esc(here.name)}</b><span class="nl-n"></span></span></button>`;
+        + `<span class="nl-dir">${icon({ group: "folder" })}<b>${esc(here.name)}</b><span class="nl-n"></span></span></button>`;
     }
     box.innerHTML = h;
     if (here) {
@@ -456,7 +450,7 @@
     }
     const pic = THUMB_EXTS.has(f.ext)
       ? `<div class="f-thumb"><img alt="" src="/api/thumb?path=${encodeURIComponent(f.path)}&mtime=${f.mtime}&size=${f.size}" /></div>`
-      : `<div class="f-thumb" style="background:${color(f.group)}">${f.group === "folder" ? "Thư mục" : `.${esc(f.ext)}`}</div>`;
+      : "";
     const canOpen = f.group !== "folder" && !f.blocked;
     s.innerHTML = `<div class="f-side-top"><span class="muted small">Chi tiết</span><button class="btn-ghost btn-xs" data-do="close">✕</button></div>${pic}
       <div class="insp-name">${esc(f.name)}</div>
@@ -466,7 +460,7 @@
       <button class="btn-secondary btn-sm" data-do="folder">Mở thư mục</button><button class="btn-secondary btn-sm" data-do="menu" title="Chép, cắt, đổi tên, xoá… (hoặc bấm chuột phải vào tệp)">Thao tác khác ▾</button></div>
       <div class="near"></div>`;
     const img = s.querySelector(".f-thumb img");
-    if (img) img.onerror = () => { img.parentElement.style.background = color(f.group); img.replaceWith(`.${f.ext}`); };
+    if (img) img.onerror = () => img.parentElement.remove();
     near(s.querySelector(".near"), f, {
       pick: (i) => { st.sel = i; st.selIndex = -1; st.picked.clear(); draw(); renderSide(); renderStatus(); },
     });

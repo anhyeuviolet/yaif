@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import io
 import json
 import os
@@ -34,6 +35,7 @@ from .imaging import long_path, short_path
 from .launcher import nested_cloud_root, root_display, same_root
 from .models import MODEL_PRESETS, YOLO_PRESETS
 from .search_app import GLOBAL_MODE, Hit, SearchEngine, open_cloud, open_file, open_in_explorer
+from .shellicons import icons as shell_icons
 from .thumbs import ThumbCache
 from .updater import UpdateError, UpdateManager
 from .winutil import spawn, terminate_tree
@@ -969,6 +971,15 @@ def create_app(cfg: Optional[Config] = None, index_dir: Optional[Path] = None,
         if res is None:
             raise HTTPException(404, "Thư mục nằm ngoài các nguồn đã thêm hoặc không đọc được.")
         return res
+
+    @app.post("/api/files/icons")
+    async def files_icons(body: dict):
+        """Icon Windows theo đuôi tệp (data URI); null nếu Windows không có icon riêng."""
+        keys = body.get("keys")
+        if not isinstance(keys, list):
+            raise HTTPException(400, "Thiếu danh sách đuôi tệp.")
+        got = await _in_thread(lambda: shell_icons([str(k) for k in keys]))
+        return {"icons": {k: v and "data:image/png;base64," + base64.b64encode(v).decode("ascii") for k, v in got.items()}}
 
     @app.post("/api/files/groups")
     def files_groups(body: dict):

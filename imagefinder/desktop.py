@@ -10,6 +10,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import shutil
 import subprocess
@@ -195,6 +196,20 @@ class TrayController:
                 pass
 
 
+def _seed_browser_profile(profile: Path) -> None:
+    """Hồ sơ trắng khiến Chrome / Edge thử đăng nhập Windows bằng mật khẩu rỗng (dồn lại thì khoá tài khoản).
+
+    Mốc năm 2100 làm trình duyệt luôn bỏ qua bước thử đó. Các mục khác trong tệp giữ nguyên."""
+    f = profile / "Local State"
+    try:
+        data = json.loads(f.read_text(encoding="utf-8")) if f.exists() else {}
+        data.setdefault("password_manager", {}).update(
+            os_password_blank=False, os_password_last_changed="15746918400000000")
+        f.write_text(json.dumps(data), encoding="utf-8")
+    except (OSError, ValueError, AttributeError):
+        pass
+
+
 class DesktopController:
     def __init__(self, cfg: Config):
         self.cfg = cfg
@@ -228,6 +243,7 @@ class DesktopController:
             return
         profile = paths.data_dir() / "app_profile"
         profile.mkdir(parents=True, exist_ok=True)
+        _seed_browser_profile(profile)
         args = [
             self._edge_exe,
             f"--app={self.url}",
@@ -235,6 +251,7 @@ class DesktopController:
             "--window-size=1360,860",
             "--no-first-run",
             "--no-default-browser-check",
+            "--disable-features=Translate,TranslateUI,msEdgeTranslate",
         ]
         self._edge_proc = subprocess.Popen(args)
 
@@ -421,12 +438,9 @@ def _startup_background(ctrl: DesktopController, autostarted: bool) -> None:
         except (LegacyError, OSError) as e:
             state.bus.log(f"⚠ Không nhập tự động được bản cũ: {e}")
 
-    # 3. Kiểm tra bản cập nhật mới sau khi giao diện đã mở ổn định (~12s)
-    if cfg.get_startup("auto_check_updates"):
-        def _delayed_update_check() -> None:
-            if not ctrl._quitting.wait(12.0):
-                state.updater.check_if_due()
-        threading.Thread(target=_delayed_update_check, daemon=True).start()
+    # 3. Kiểm tra bản cập nhật mới sau khi giao diện đã mở ổn định (~12s), rồi định kỳ khi app còn chạy
+    threading.Thread(target=state.updater.watch, daemon=True, name="update-watch",
+                     args=(ctrl._quitting, lambda: cfg.get_startup("auto_check_updates"))).start()
 
     # 4. Tự cập nhật index khi khởi động cùng Windows
     if autostarted and cfg.get_startup("auto_index_on_start") and cfg.image_roots:
@@ -497,6 +511,8 @@ def main(argv: Optional[List[str]] = None) -> int:
                     confirm_close=False,
                 )
                 ctrl.window = win
+                if ctrl._quitting.is_set():  # lệnh thoát tới trước khi có cửa sổ: server đã tắt, đừng mở cửa sổ trống
+                    return 0
 
                 def on_closing():
                     if ctrl._quitting.is_set():
